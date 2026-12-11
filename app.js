@@ -1,0 +1,772 @@
+import { previewAll, dayIndex, formatDelay, MIN, DAY } from './fsrs.js';
+
+const KEY = 'kiokucard.v1';
+const PREV_KEY = 'kiokucard.v1.before-import';
+const BROKEN_KEY = 'kiokucard.v1.broken';
+const REV_KEY = 'kiokucard.v1.rev';
+const DRAFT_KEY = 'kiokucard.v1.draft';
+const DRAFT_FIELDS = ['front', 'back', 'bulk'];
+
+// 追加・編集の入力中に画面が止まっても、開き直した時に戻せるよう下書きを端末に残す
+function keepDraft() {
+  if (!['add', 'edit'].includes(view.name)) return;
+  const d = { name: view.name, deckId: view.deckId, cardId: view.cardId };
+  let any = false;
+  for (const k of DRAFT_FIELDS) {
+    const el = document.getElementById(k);
+    if (el && el.value) { d[k] = el.value; any = true; }
+  }
+  try { if (any) localStorage.setItem(DRAFT_KEY, JSON.stringify(d)); } catch {}
+}
+
+function restoreDraft() {
+  let d;
+  try { d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); } catch { d = null; }
+  if (!d || d.name !== view.name || d.deckId !== view.deckId || d.cardId !== view.cardId) return;
+  for (const k of DRAFT_FIELDS) {
+    const el = document.getElementById(k);
+    if (el && typeof d[k] === 'string') el.value = d[k];
+  }
+  localStorage.removeItem(DRAFT_KEY);
+  const st = document.getElementById('status');
+  if (st) st.textContent = '前の入力を戻しました。';
+}
+const LEARN_AHEAD = 20 * MIN;
+const BACKUP_WARN_DAYS = 7;
+const APP_VERSION = '1.0.1';
+
+const $app = document.getElementById('app');
+
+// ---------- データ ----------
+function freshDb() {
+  return {
+    app: 'kioku-card',
+    version: 1,
+    settings: { newPerDay: 20, retention: 0.9 },
+    lastBackup: null,
+    decks: [],
+    cards: [],
+    today: { day: -1, newByDeck: {} },
+  };
+}
+
+const STATES = new Set(['new', 'learning', 'relearning', 'review']);
+const RETENTIONS = [0.8, 0.85, 0.9, 0.93, 0.95];
+const okId = (x) => typeof x === 'string' && x !== '';
+const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : undefined);
+const count = (x) => (Number.isInteger(x) && x >= 0 ? x : 0);
+
+// 読み込んだ物は、知っている項目だけを型を確かめて写す（細工された値を画面に出さない）
+function cleanCard(c) {
+  const out = { id: c.id, deckId: c.deckId, front: c.front, back: c.back, state: c.state, due: c.due,
+    created: num(c.created) ?? 0, reps: count(c.reps), lapses: count(c.lapses), step: count(c.step) };
+  for (const k of ['s', 'd', 'last', 'ivl']) if (num(c[k]) !== undefined) out[k] = c[k];
+  if (out.state !== 'new' && (out.s === undefined || out.d === undefined)) { out.state = 'new'; out.due = 0; }
+  return out;
+}
+
+function cleanSettings(x) {
+  const f = freshDb().settings;
+  if (!x || typeof x !== 'object') return f;
+  return {
+    newPerDay: Number.isInteger(x.newPerDay) ? Math.min(999, Math.max(0, x.newPerDay)) : f.newPerDay,
+    retention: RETENTIONS.includes(x.retention) ? x.retention : f.retention,
+  };
+}
+
+function cleanToday(t) {
+  if (!t || typeof t !== 'object' || !Number.isInteger(t.day) || !t.newByDeck || typeof t.newByDeck !== 'object') return freshDb().today;
+  const newByDeck = {};
+  for (const [k, v] of Object.entries(t.newByDeck)) if (count(v)) newByDeck[k] = v;
+  return { day: t.day, newByDeck };
+}
+
+// 形の合わないデッキ・カードは除く（描画で落ちないように）。除いた数も返す
+function cleanItems(d) {
+  const decks = (Array.isArray(d.decks) ? d.decks : []).filter((x) => x && typeof x === 'object' && okId(x.id) && typeof x.name === 'string')
+    .map((x) => ({ id: x.id, name: x.name, created: num(x.created) ?? 0 }));
+  const deckIds = new Set(decks.map((x) => x.id));
+  const cards = (Array.isArray(d.cards) ? d.cards : []).filter((c) => c && typeof c === 'object' && okId(c.id)
+    && deckIds.has(c.deckId) && typeof c.front === 'string' && typeof c.back === 'string'
+    && STATES.has(c.state) && Number.isFinite(c.due)).map(cleanCard);
+  const total = (Array.isArray(d.decks) ? d.decks.length : 0) + (Array.isArray(d.cards) ? d.cards.length : 0);
+  return { decks, cards, dropped: total - decks.length - cards.length };
+}
+
+function normalize(d) {
+  const f = freshDb();
+  const { decks, cards, dropped } = cleanItems(d);
+  const out = {
+    ...f,
+    settings: cleanSettings(d.settings),
+    lastBackup: num(d.lastBackup) ?? null,
+    today: cleanToday(d.today),
+    decks,
+    cards,
+  };
+  Object.defineProperty(out, 'dropped', { value: dropped, enumerable: false });
+  return out;
+}
+
+// 読めない保存データは消さずに別の名前で残し、空で始める
+function load() {
+  const raw = localStorage.getItem(KEY);
+  if (!raw) return freshDb();
+  try {
+    const d = JSON.parse(raw);
+    if (!d || typeof d !== 'object') throw new Error('形が違う');
+    const out = normalize(d);
+    if (out.dropped) localStorage.setItem(BROKEN_KEY, raw);
+    return out;
+  } catch (e) {
+    console.error(e);
+    try { localStorage.setItem(BROKEN_KEY, raw); } catch {}
+    loadProblem = true;
+    return freshDb();
+  }
+}
+
+let loadProblem = false;
+
+let db = load();
+const readRev = () => Number(localStorage.getItem(REV_KEY)) || 0;
+let loadedRev = readRev();
+
+// 書き込める画面は1つだけ（Web Locks）。ほかの画面で開いている間は、こちらは止めて上書きを防ぐ
+const LOCK = 'kioku-card-writer';
+let writable = !navigator.locks; // 鍵の仕組みが無いブラウザーでは、下の版番号の照合だけで守る
+let blocked = false;
+
+function holdLock(steal) {
+  return new Promise((resolve) => {
+    navigator.locks.request(LOCK, steal ? { steal: true } : { ifAvailable: true }, (lock) => {
+      if (!lock) { resolve(false); return null; }
+      writable = true;
+      blocked = false;
+      db = load();
+      loadedRev = readRev();
+      resolve(true);
+      return new Promise(() => {}); // 画面を閉じるまで持ち続ける
+    }).catch(() => {
+      // ほかの画面が「こちらで使う」で鍵を取った
+      writable = false;
+      blocked = true;
+      render();
+    });
+  });
+}
+
+function save() {
+  if (!writable) {
+    blocked = true;
+    render();
+    return false;
+  }
+  if (readRev() !== loadedRev) {
+    keepDraft();
+    alert('ほかの画面で変更がありました。入力はそのまま残しています。この画面を開き直してから、もう一度してください。');
+    return false;
+  }
+  try {
+    localStorage.setItem(KEY, JSON.stringify(db));
+    loadedRev += 1;
+    localStorage.setItem(REV_KEY, String(loadedRev));
+    localStorage.removeItem(DRAFT_KEY);
+    return true;
+  } catch (e) {
+    alert('保存できませんでした。端末の容量が足りないかもしれません。設定から控えを書き出してください。');
+    return false;
+  }
+}
+
+let seq = 0;
+function uid() {
+  seq = (seq + 1) % 1296;
+  return Date.now().toString(36) + seq.toString(36).padStart(2, '0') + Math.random().toString(36).slice(2, 7);
+}
+
+function todayInfo(now = Date.now()) {
+  const di = dayIndex(now);
+  if (db.today.day !== di) db.today = { day: di, newByDeck: {} };
+  return db.today;
+}
+
+const deckById = (id) => db.decks.find((d) => d.id === id);
+const cardsOf = (deckId) => db.cards.filter((c) => c.deckId === deckId);
+const isLearning = (c) => c.state === 'learning' || c.state === 'relearning';
+const byDue = (a, b) => a.due - b.due;
+
+function newLeft(deckId) {
+  return Math.max(0, db.settings.newPerDay - (todayInfo().newByDeck[deckId] || 0));
+}
+
+function counts(deckId, now = Date.now()) {
+  const di = dayIndex(now);
+  let nw = 0;
+  let learn = 0;
+  let review = 0;
+  for (const c of db.cards) {
+    if (c.deckId !== deckId) continue;
+    if (c.state === 'new') nw++;
+    else if (c.state === 'review') { if (dayIndex(c.due) <= di) review++; }
+    else if (dayIndex(c.due) <= di) learn++;
+  }
+  return { new: Math.min(nw, newLeft(deckId)), learn, review, all: nw + learn + review };
+}
+
+function nextCard(deckId, now = Date.now()) {
+  const di = dayIndex(now);
+  const cards = cardsOf(deckId);
+  const learning = cards.filter(isLearning).sort(byDue);
+  if (learning.length && learning[0].due <= now) return { card: learning[0] };
+  const reviews = cards.filter((c) => c.state === 'review' && dayIndex(c.due) <= di).sort(byDue);
+  if (reviews.length) return { card: reviews[0] };
+  if (newLeft(deckId) > 0) {
+    const fresh = cards.filter((c) => c.state === 'new').sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : 1));
+    if (fresh.length) return { card: fresh[0] };
+  }
+  if (learning.length && learning[0].due <= now + LEARN_AHEAD) return { card: learning[0] };
+  const later = learning.find((c) => dayIndex(c.due) <= di);
+  return { card: null, waitUntil: later ? later.due : null };
+}
+
+function makeCard(deckId, front, back) {
+  return { id: uid(), deckId, front, back, created: Date.now(), state: 'new', due: 0, reps: 0, lapses: 0 };
+}
+
+// ---------- 小道具 ----------
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+const firstLine = (s) => String(s || '').split('\n')[0];
+
+function fmtDate(ms) {
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function dueLabel(c, now = Date.now()) {
+  if (c.state === 'new') return '新しい';
+  const days = dayIndex(c.due) - dayIndex(now);
+  if (isLearning(c)) return c.due <= now ? '学習中（いま）' : `学習中（${formatDelay(c.due - now)}後）`;
+  if (days <= 0) return '今日の復習';
+  return `${days}日後`;
+}
+
+function deckOptions(selected) {
+  return db.decks.map((d) => `<option value="${esc(d.id)}"${d.id === selected ? ' selected' : ''}>${esc(d.name)}</option>`).join('');
+}
+
+function header(title, { back = true, right = '' } = {}) {
+  return `<header class="bar">
+    ${back ? '<button class="ghost" data-act="home">‹ もどる</button>' : '<span></span>'}
+    <h1>${esc(title)}</h1>
+    <div class="bar-right">${right}</div>
+  </header>`;
+}
+
+// ---------- 画面 ----------
+let view = { name: 'home' };
+let study = null; // { deckId, card, shown, undo, timer }
+
+function go(v) {
+  if (study?.timer) clearTimeout(study.timer);
+  view = v;
+  render();
+  window.scrollTo(0, 0);
+}
+
+function render() {
+  if (blocked) {
+    keepDraft();
+    $app.innerHTML = `${header('きおくカード', { back: false })}<main class="done">
+      <h2>ほかの画面で開いています</h2>
+      <p class="hint">同じデータを2つの画面で同時に書き換えると、片方の変更が消えるため、こちらは止めています。</p>
+      <button class="primary wide" data-act="takeOver">こちらで使う</button></main>`;
+    return;
+  }
+  const fn = screens[view.name] || screens.home;
+  $app.innerHTML = fn();
+  after[view.name]?.();
+}
+
+const screens = {
+  home() {
+    const now = Date.now();
+    const needBackup = db.cards.length > 0 && (!db.lastBackup || now - db.lastBackup > BACKUP_WARN_DAYS * DAY);
+    const decks = db.decks.map((d) => {
+      const n = counts(d.id, now);
+      const total = cardsOf(d.id).length;
+      return `<li class="deck">
+        <button class="deck-main" data-act="study" data-id="${esc(d.id)}">
+          <span class="deck-name">${esc(d.name)}</span>
+          <span class="deck-counts">
+            <span class="c-new" title="新しい">${n.new}</span>
+            <span class="c-learn" title="学習中">${n.learn}</span>
+            <span class="c-review" title="復習">${n.review}</span>
+          </span>
+          <span class="deck-total">全${total}枚</span>
+        </button>
+        <div class="deck-actions">
+          <button data-act="add" data-id="${esc(d.id)}">＋カード</button>
+          <button data-act="list" data-id="${esc(d.id)}">一覧</button>
+          <button data-act="renameDeck" data-id="${esc(d.id)}">名前</button>
+          <button class="danger-text" data-act="deleteDeck" data-id="${esc(d.id)}">消す</button>
+        </div>
+      </li>`;
+    }).join('');
+    return `${header('きおくカード', { back: false, right: '<button class="ghost" data-act="settings">設定</button>' })}
+      <main>
+        ${loadProblem ? `<div class="notice">保存データの一部が読めませんでした。元のデータは端末に別の名前で残してあります。控えのファイルがあれば設定から読み込んでください。</div>` : ''}
+        ${needBackup ? `<div class="notice">控えを${db.lastBackup ? `${BACKUP_WARN_DAYS}日以上` : 'まだ'}取っていません。
+          <button data-act="exportData">いま書き出す</button></div>` : ''}
+        ${db.decks.length ? `<p class="legend"><span class="c-new">新しい</span><span class="c-learn">学習中</span><span class="c-review">復習</span></p>
+          <ul class="decks">${decks}</ul>` : '<p class="empty">まずはデッキ（カードの束）を作りましょう。</p>'}
+        <button class="primary wide" data-act="newDeck">＋ 新しいデッキ</button>
+      </main>`;
+  },
+
+  study() {
+    const deck = deckById(study.deckId);
+    if (!deck) return screens.home();
+    const n = counts(deck.id);
+    const undoBtn = `<button class="ghost" data-act="undo"${study.undo ? '' : ' disabled'}>戻す</button>`;
+    const top = header(deck.name, { right: undoBtn });
+    const countLine = `<p class="study-counts"><span class="c-new">${n.new}</span><span class="c-learn">${n.learn}</span><span class="c-review">${n.review}</span></p>`;
+    if (!study.card) {
+      const wait = study.waitUntil ? `<p>あと${formatDelay(study.waitUntil - Date.now())}で、もう一度出すカードがあります。</p>
+        <button class="wide" data-act="recheck">確かめる</button>` : '';
+      return `${top}<main class="done">${countLine}<h2>今日の分はおわりです</h2>${wait}
+        <button class="primary wide" data-act="home">デッキの一覧へ</button></main>`;
+    }
+    const c = study.card;
+    const face = `<div class="face front">${esc(c.front)}</div>${study.shown ? `<hr class="divider"><div class="face back">${esc(c.back)}</div>` : ''}`;
+    let bar;
+    if (!study.shown) {
+      bar = '<button class="primary big" data-act="show">答えを見る</button>';
+    } else {
+      const now = Date.now();
+      const p = previewAll(c, now, db.settings.retention);
+      const labels = { 1: 'もう一度', 2: '難しい', 3: '正解', 4: '簡単' };
+      bar = [1, 2, 3, 4].map((g) => `<button class="rate r${g}" data-act="rate" data-g="${g}">
+        <small>${formatDelay(p[g].due - now)}</small><span>${labels[g]}</span></button>`).join('');
+    }
+    return `${top}<main class="study">${countLine}
+      <div class="card-box" data-act="${study.shown ? '' : 'show'}">${face}</div>
+      <button class="ghost small" data-act="editCurrent">このカードを直す</button>
+      </main>
+      <footer class="answer-bar${study.shown ? ' four' : ''}">${bar}</footer>`;
+  },
+
+  add() {
+    if (!db.decks.length) return screens.home();
+    const deckId = deckById(view.deckId) ? view.deckId : db.decks[0].id;
+    return `${header('カードを追加')}
+      <main class="form">
+        <label>デッキ<select id="deck">${deckOptions(deckId)}</select></label>
+        <label>表（問題）<textarea id="front" rows="3" placeholder="例：apple"></textarea></label>
+        <label>裏（答え）<textarea id="back" rows="3" placeholder="例：りんご"></textarea></label>
+        <button class="primary wide" data-act="addCard">追加する</button>
+        <p class="status" id="status">${esc(view.status || '')}</p>
+        <details>
+          <summary>まとめて追加する</summary>
+          <p class="hint">1行に1枚。表と裏を区切り文字で分けます。表計算ソフトや、ほかの暗記アプリから書き出したテキスト（タブ区切り）もそのまま貼れます。# で始まる行は読み飛ばします。</p>
+          <label>区切り文字<select id="sep">
+            <option value="tab">タブ</option>
+            <option value="comma">カンマ（,）</option>
+            <option value="slash">スラッシュ（/）</option>
+          </select></label>
+          <textarea id="bulk" rows="6" placeholder="apple,りんご&#10;dog,犬"></textarea>
+          <button class="wide" data-act="addBulk">まとめて追加する</button>
+        </details>
+      </main>`;
+  },
+
+  list() {
+    const deck = deckById(view.deckId);
+    if (!deck) return screens.home();
+    return `${header(deck.name, { right: `<button class="ghost" data-act="add" data-id="${esc(deck.id)}">＋</button>` })}
+      <main>
+        <input id="search" type="search" placeholder="カードを探す" value="${esc(view.q || '')}">
+        <ul class="cards" id="cardList">${cardRows(deck.id, view.q || '')}</ul>
+      </main>`;
+  },
+
+  edit() {
+    const c = db.cards.find((x) => x.id === view.cardId);
+    if (!c) return screens.home();
+    return `${header('カードを直す')}
+      <main class="form">
+        <label>デッキ<select id="deck">${deckOptions(c.deckId)}</select></label>
+        <label>表（問題）<textarea id="front" rows="4">${esc(c.front)}</textarea></label>
+        <label>裏（答え）<textarea id="back" rows="4">${esc(c.back)}</textarea></label>
+        <button class="primary wide" data-act="saveCard">保存する</button>
+        <p class="meta">状態：${esc(dueLabel(c))}　答えた回数：${c.reps || 0}　忘れた回数：${c.lapses || 0}</p>
+        <div class="row">
+          <button data-act="resetCard">新しいカードに戻す</button>
+          <button class="danger" data-act="deleteCard">このカードを消す</button>
+        </div>
+      </main>`;
+  },
+
+  settings() {
+    const r = db.settings.retention;
+    const opts = [0.8, 0.85, 0.9, 0.93, 0.95].map((v) => `<option value="${v}"${v === r ? ' selected' : ''}>${Math.round(v * 100)}%</option>`).join('');
+    return `${header('設定')}
+      <main class="form">
+        <label>1日に出す新しいカード（デッキごと）<input id="newPerDay" type="number" inputmode="numeric" min="0" max="999" value="${esc(String(db.settings.newPerDay))}"></label>
+        <label>覚えている割合の目標<select id="retention">${opts}</select></label>
+        <p class="hint">高くすると忘れにくくなる代わりに、毎日の復習が増えます。ふつうは90%。</p>
+        <button class="primary wide" data-act="saveSettings">保存する</button>
+
+        <h2>控え</h2>
+        <p class="hint">データはこの iPhone の中だけにあります。機種変更や Safari のデータ消去に備えて、ときどき書き出して「ファイル」や iCloud Drive に置いてください。</p>
+        <p class="meta">最後に書き出した日：${db.lastBackup ? esc(fmtDate(db.lastBackup)) : 'まだ'}　カード：${db.cards.length}枚</p>
+        <button class="wide" data-act="exportData">控えを書き出す</button>
+        <label class="file-label">控えを読み込む
+          <select id="importMode">
+            <option value="merge">今のデータに足す（同じカードは控えの方にする）</option>
+            <option value="replace">今のデータを全部置き換える</option>
+          </select>
+          <input id="importFile" type="file" accept="application/json,.json">
+        </label>
+        <p class="meta" id="persist"></p>
+        <p class="meta">カードはこの端末のブラウザーの中だけに保存され、どこにも送りません。アプリを配っている GitHub は、ほかのサイトと同じく開いた時の記録（IP アドレスなど）を残します。書き出した控えは、渡した相手に中身が見えます。</p>
+        <p class="meta">きおくカード ${APP_VERSION}</p>
+      </main>`;
+  },
+};
+
+function cardRows(deckId, q) {
+  const needle = q.trim().toLowerCase();
+  const list = cardsOf(deckId)
+    .filter((c) => !needle || `${c.front}\n${c.back}`.toLowerCase().includes(needle))
+    .sort((a, b) => b.created - a.created);
+  if (!list.length) return `<li class="empty">${needle ? '見つかりません' : 'カードがありません'}</li>`;
+  const now = Date.now();
+  return list.map((c) => `<li><button class="card-row" data-act="edit" data-id="${esc(c.id)}">
+      <span class="cr-front">${esc(firstLine(c.front))}</span>
+      <span class="cr-back">${esc(firstLine(c.back))}</span>
+      <span class="cr-due">${esc(dueLabel(c, now))}</span>
+    </button></li>`).join('');
+}
+
+const after = {
+  add() { restoreDraft(); },
+  edit() { restoreDraft(); },
+  list() {
+    const s = document.getElementById('search');
+    s.addEventListener('input', () => {
+      view.q = s.value;
+      document.getElementById('cardList').innerHTML = cardRows(view.deckId, view.q);
+    });
+  },
+  settings() {
+    document.getElementById('importFile').addEventListener('change', importData);
+    const p = document.getElementById('persist');
+    navigator.storage?.persisted?.().then((ok) => {
+      p.textContent = ok ? 'この端末では、データを消されにくい設定になっています。' : '';
+    }).catch(() => {});
+  },
+  study() {
+    if (!study.card && study.waitUntil) {
+      const ms = Math.max(1000, study.waitUntil - Date.now() - LEARN_AHEAD + 500);
+      study.timer = setTimeout(() => { if (view.name === 'study') pickNext(); }, Math.min(ms, 60 * MIN));
+    }
+  },
+};
+
+// ---------- 学ぶ ----------
+function startStudy(deckId) {
+  study = { deckId, card: null, shown: false, undo: null, timer: null };
+  view = { name: 'study' };
+  pickNext();
+  window.scrollTo(0, 0);
+}
+
+function pickNext() {
+  if (study.timer) clearTimeout(study.timer);
+  const r = nextCard(study.deckId);
+  study.card = r.card;
+  study.waitUntil = r.waitUntil;
+  study.shown = false;
+  render();
+}
+
+function rate(g) {
+  const c = study.card;
+  if (!c || !study.shown) return;
+  const now = Date.now();
+  const res = previewAll(c, now, db.settings.retention)[g];
+  study.undo = { card: { ...c }, today: JSON.parse(JSON.stringify(todayInfo(now))) };
+  const wasNew = c.state === 'new';
+  const i = db.cards.findIndex((x) => x.id === c.id);
+  db.cards[i] = { ...c, ...res };
+  if (wasNew) {
+    const t = todayInfo(now);
+    t.newByDeck[c.deckId] = (t.newByDeck[c.deckId] || 0) + 1;
+  }
+  if (!save()) return;
+  pickNext();
+}
+
+function undo() {
+  if (!study?.undo) return;
+  const { card, today } = study.undo;
+  const i = db.cards.findIndex((x) => x.id === card.id);
+  if (i < 0) return;
+  db.cards[i] = card;
+  db.today = today;
+  if (!save()) return;
+  study.undo = null;
+  study.card = db.cards[i];
+  study.shown = false;
+  render();
+}
+
+// ---------- 操作 ----------
+function splitLine(line, sep) {
+  if (sep === 'tab') {
+    const i = line.indexOf('\t');
+    return i < 0 ? null : [line.slice(0, i), line.slice(i + 1).split('\t')[0]];
+  }
+  const ch = sep === 'comma' ? ',' : '/';
+  const i = line.indexOf(ch);
+  return i < 0 ? null : [line.slice(0, i), line.slice(i + 1)];
+}
+
+function cleanField(s) {
+  let t = s.trim();
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) t = t.slice(1, -1).replace(/""/g, '"');
+  t = t.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(div|p)>/gi, '\n').replace(/<[^>]+>/g, '');
+  t = t.replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+  return t.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function parseBulk(text, sep) {
+  const cards = [];
+  let skipped = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    if (!raw.trim() || raw.startsWith('#')) continue;
+    const parts = splitLine(raw, sep);
+    if (!parts) { skipped++; continue; }
+    const front = cleanField(parts[0]);
+    const back = cleanField(parts[1]);
+    if (!front) { skipped++; continue; }
+    cards.push([front, back]);
+  }
+  return { cards, skipped };
+}
+
+function exportData() {
+  const now = Date.now();
+  const d = new Date(now);
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const name = `kioku-card-${stamp}.json`;
+  const json = JSON.stringify({ ...db, exportedAt: now }, null, 1);
+  const file = new File([json], name, { type: 'application/json' });
+  const done = () => { db.lastBackup = now; save(); render(); };
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    navigator.share({ files: [file], title: name }).then(done).catch((e) => {
+      if (e && e.name !== 'AbortError') downloadFile(file, done);
+    });
+  } else {
+    downloadFile(file, done);
+  }
+}
+
+function downloadFile(file, done) {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  done();
+}
+
+function importData(ev) {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  const mode = document.getElementById('importMode').value;
+  f.text().then((text) => {
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error('JSON として読めませんでした。'); }
+    if (!data || data.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks)) {
+      throw new Error('きおくカードの控えではないようです。');
+    }
+    const incoming = normalize(data);
+    delete incoming.exportedAt;
+    if (!incoming.decks.length && (data.decks.length || data.cards.length)) throw new Error('中身の形が合わず、使えるカードがありませんでした。');
+    if (mode === 'replace') {
+      if (!confirm(`今のデータ（${db.cards.length}枚）を、控えのデータ（${incoming.cards.length}枚）に置き換えます。よいですか？`)) return;
+      localStorage.setItem(PREV_KEY, JSON.stringify(db));
+      db = incoming;
+    } else {
+      localStorage.setItem(PREV_KEY, JSON.stringify(db));
+      const decks = new Map(db.decks.map((d) => [d.id, d]));
+      for (const d of incoming.decks) decks.set(d.id, d);
+      const cards = new Map(db.cards.map((c) => [c.id, c]));
+      for (const c of incoming.cards) cards.set(c.id, c);
+      db.decks = [...decks.values()];
+      db.cards = [...cards.values()];
+    }
+    if (!save()) return;
+    alert(`読み込みました。デッキ${db.decks.length}個・カード${db.cards.length}枚になりました。${incoming.dropped ? `（形の合わない${incoming.dropped}件は除きました）` : ''}`);
+    go({ name: 'home' });
+  }).catch((e) => {
+    alert(`読み込めませんでした：${e.message}`);
+  }).finally(() => { ev.target.value = ''; });
+}
+
+const val = (id) => document.getElementById(id).value;
+
+const actions = {
+  home: () => go({ name: 'home' }),
+  settings: () => go({ name: 'settings' }),
+  study: (d) => startStudy(d.id),
+  add: (d) => go({ name: 'add', deckId: d.id }),
+  list: (d) => go({ name: 'list', deckId: d.id, q: '' }),
+  edit: (d) => go({ name: 'edit', cardId: d.id, from: view }),
+  newDeck() {
+    const name = (prompt('新しいデッキの名前') || '').trim();
+    if (!name) return;
+    db.decks.push({ id: uid(), name, created: Date.now() });
+    if (!save()) return;
+    render();
+  },
+  renameDeck(d) {
+    const deck = deckById(d.id);
+    const name = (prompt('デッキの名前', deck.name) || '').trim();
+    if (!name) return;
+    deck.name = name;
+    if (!save()) return;
+    render();
+  },
+  deleteDeck(d) {
+    const deck = deckById(d.id);
+    const n = cardsOf(d.id).length;
+    if (!confirm(`「${deck.name}」と、その中のカード${n}枚を消します。元に戻せません。よいですか？`)) return;
+    db.decks = db.decks.filter((x) => x.id !== d.id);
+    db.cards = db.cards.filter((c) => c.deckId !== d.id);
+    if (!save()) return;
+    render();
+  },
+  show() {
+    if (study && study.card && !study.shown) { study.shown = true; render(); }
+  },
+  rate: (d) => rate(Number(d.g)),
+  undo,
+  recheck: () => pickNext(),
+  editCurrent() {
+    if (study?.card) go({ name: 'edit', cardId: study.card.id, from: { name: 'study' } });
+  },
+  addCard() {
+    const front = val('front').trim();
+    const back = val('back').trim();
+    const deckId = val('deck');
+    if (!front) { document.getElementById('status').textContent = '表（問題）を入れてください。'; return; }
+    db.cards.push(makeCard(deckId, front, back));
+    if (!save()) return;
+    view = { name: 'add', deckId, status: `追加しました（このデッキは${cardsOf(deckId).length}枚）` };
+    render();
+    document.getElementById('front').focus();
+  },
+  addBulk() {
+    const deckId = val('deck');
+    const { cards, skipped } = parseBulk(val('bulk'), val('sep'));
+    if (!cards.length) { alert('追加できる行がありませんでした。区切り文字を確かめてください。'); return; }
+    const base = Date.now();
+    cards.forEach(([f, b], i) => { const c = makeCard(deckId, f, b); c.created = base + i; db.cards.push(c); });
+    if (!save()) return;
+    view = { name: 'add', deckId, status: `${cards.length}枚追加しました${skipped ? `（読めなかった行${skipped}行）` : ''}` };
+    render();
+  },
+  saveCard() {
+    const c = db.cards.find((x) => x.id === view.cardId);
+    const front = val('front').trim();
+    if (!front) { alert('表（問題）を入れてください。'); return; }
+    c.front = front;
+    c.back = val('back').trim();
+    c.deckId = val('deck');
+    if (!save()) return;
+    leaveEdit();
+  },
+  resetCard() {
+    const c = db.cards.find((x) => x.id === view.cardId);
+    if (!confirm('覚えた記録を消して、新しいカードに戻します。よいですか？')) return;
+    const i = db.cards.indexOf(c);
+    db.cards[i] = makeCard(c.deckId, c.front, c.back);
+    db.cards[i].id = c.id;
+    if (!save()) return;
+    leaveEdit();
+  },
+  deleteCard() {
+    if (!confirm('このカードを消します。元に戻せません。よいですか？')) return;
+    db.cards = db.cards.filter((x) => x.id !== view.cardId);
+    if (!save()) return;
+    leaveEdit();
+  },
+  saveSettings() {
+    const n = Math.round(Number(val('newPerDay')));
+    db.settings.newPerDay = Number.isFinite(n) ? Math.min(999, Math.max(0, n)) : 20;
+    db.settings.retention = Number(val('retention')) || 0.9;
+    if (!save()) return;
+    go({ name: 'home' });
+  },
+  exportData,
+  async takeOver() {
+    if (await holdLock(true)) { view = { name: 'home' }; render(); }
+  },
+};
+
+function leaveEdit() {
+  const from = view.from || { name: 'home' };
+  if (from.name === 'study' && study) {
+    const c = study.card && db.cards.find((x) => x.id === study.card.id);
+    view = { name: 'study' };
+    if (c && c.deckId === study.deckId) { study.card = c; render(); } else pickNext();
+    return;
+  }
+  go(from);
+}
+
+$app.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el || el.disabled || !el.dataset.act) return;
+  const fn = actions[el.dataset.act];
+  if (fn) { e.preventDefault(); fn(el.dataset); }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (view.name !== 'study' || !study?.card) return;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+  if (!study.shown && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); actions.show(); return; }
+  if (study.shown && /^[1-4]$/.test(e.key)) { e.preventDefault(); rate(Number(e.key)); }
+  if (study.shown && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); rate(3); }
+});
+
+// 日付が変わった後や、ほかのアプリから戻った時に数え直す
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (view.name === 'home') render();
+  if (view.name === 'study' && !study?.card) pickNext();
+});
+
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  navigator.serviceWorker.register('./sw.js').catch((e) => console.warn(e));
+}
+navigator.storage?.persist?.().catch(() => {});
+
+// 鍵の返事が来ないブラウザーでも開けるように、1.5秒で版番号の照合だけの守りに切り替える
+const lockAnswer = navigator.locks
+  ? Promise.race([holdLock(false), new Promise((r) => setTimeout(() => r('timeout'), 1500))])
+  : Promise.resolve(true);
+lockAnswer.then((ok) => {
+  if (ok === 'timeout') writable = true;
+  else if (!ok) blocked = true;
+  render();
+});
+
+// テスト用（画面の動きを外から確かめる）
+window.__kioku = { get db() { return db; }, get blocked() { return blocked; }, actions, nextCard, counts, parseBulk };
