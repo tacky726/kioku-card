@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -42,7 +42,7 @@ function freshDb() {
   return {
     app: 'kioku-card',
     version: 2,
-    settings: { newPerDay: 20, retention: DEFAULT_RETENTION },
+    settings: { newPerDay: 20, retention: DEFAULT_RETENTION, mix: true },
     lastBackup: null,
     decks: [],
     cards: [],
@@ -70,6 +70,7 @@ function cleanSettings(x) {
   if (!x || typeof x !== 'object') return f;
   return {
     newPerDay: Number.isInteger(x.newPerDay) ? Math.min(999, Math.max(0, x.newPerDay)) : f.newPerDay,
+    mix: x.mix !== false,
     retention: RETENTIONS.includes(x.retention) ? x.retention : f.retention,
   };
 }
@@ -218,16 +219,37 @@ function counts(deckId, now = Date.now()) {
   return { new: Math.min(nw, newLeft(deckId)), learn, review, all: nw + learn + review };
 }
 
+// 新規は作成順の流れを残しつつ、離れた位置からも出す。
+// 既習枚数を使えば、途中で閉じても毎日1枚だけでも同じ段階に偏らない。
+function mixedNew(fresh, studied) {
+  const phase = studied % 3;
+  if (phase === 2) return fresh[0];
+  const near = Math.min(8, Math.ceil(fresh.length / 2));
+  const start = phase === 0 ? 0 : near;
+  const end = phase === 0 ? near : fresh.length;
+  return fresh[start + Math.floor(Math.random() * (end - start))];
+}
+
 function nextCard(deckId, now = Date.now()) {
   const di = dayIndex(now);
   const cards = cardsOf(deckId);
   const learning = cards.filter(isLearning).sort(byDue);
   if (learning.length && learning[0].due <= now) return { card: learning[0] };
   const reviews = cards.filter((c) => c.state === 'review' && dayIndex(c.due) <= di).sort(byDue);
-  if (reviews.length) return { card: reviews[0] };
+  if (reviews.length) {
+    if (!db.settings.mix) return { card: reviews[0] };
+    // 古い復習日を優先。同じ学習日（午前4時区切り）の中だけ順番を変える。
+    const oldest = dayIndex(reviews[0].due);
+    const group = reviews.filter((c) => dayIndex(c.due) === oldest);
+    return { card: group[Math.floor(Math.random() * group.length)] };
+  }
   if (newLeft(deckId) > 0) {
     const fresh = cards.filter((c) => c.state === 'new').sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : 1));
-    if (fresh.length) return { card: fresh[0] };
+    if (fresh.length) {
+      const card = db.settings.mix && fresh.length > 1
+        ? mixedNew(fresh, cards.length - fresh.length) : fresh[0];
+      return { card };
+    }
   }
   // 分単位の学習は午前4時をまたぐ場合も指定時刻まで待つ。
   return { card: null, waitUntil: learning[0]?.due ?? null };
@@ -430,6 +452,11 @@ const screens = {
     return `${header('設定')}
       <main class="form">
         <label>1日に出す新しいカード（デッキごと）<input id="newPerDay" type="number" inputmode="numeric" min="0" max="999" value="${esc(String(db.settings.newPerDay))}"></label>
+        <label>出題順<select id="order">
+          <option value="mix"${db.settings.mix ? ' selected' : ''}>ほどよく混ぜる</option>
+          <option value="ordered"${db.settings.mix ? '' : ' selected'}>従来の順番</option>
+        </select></label>
+        <p class="hint">混ぜると、新しいカードは古いものを中心に、後のほうからも出します。復習は同じ予定日の中だけ順番を変えます。復習間隔は変わりません。</p>
         <label>覚えている割合の目標<select id="retention">${opts}</select></label>
         <p class="hint">初期設定は93%です。高くすると復習が増えます。次の回答から反映されます。</p>
         <p class="hint">分単位の復習は、ほかのカードがなくても表示した時間まで待ちます。</p>
@@ -784,6 +811,7 @@ const actions = {
   saveSettings() {
     const n = Math.round(Number(val('newPerDay')));
     db.settings.newPerDay = Number.isFinite(n) ? Math.min(999, Math.max(0, n)) : 20;
+    db.settings.mix = val('order') === 'mix';
     db.settings.retention = Number(val('retention')) || DEFAULT_RETENTION;
     if (!save()) return;
     go({ name: 'home' });
