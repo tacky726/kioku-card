@@ -31,9 +31,9 @@ function restoreDraft() {
   const st = document.getElementById('status');
   if (st) st.textContent = '前の入力を戻しました。';
 }
-const LEARN_AHEAD = 20 * MIN;
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.1.0';
+const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
 
@@ -41,8 +41,8 @@ const $app = document.getElementById('app');
 function freshDb() {
   return {
     app: 'kioku-card',
-    version: 1,
-    settings: { newPerDay: 20, retention: 0.9 },
+    version: 2,
+    settings: { newPerDay: 20, retention: DEFAULT_RETENTION },
     lastBackup: null,
     decks: [],
     cards: [],
@@ -104,6 +104,10 @@ function normalize(d) {
     decks,
     cards,
   };
+  // 旧版の標準値だけを移す。更新後に自分で90%を選び直した場合はそのまま。
+  if ((d.version == null || d.version === 1) && out.settings.retention === 0.9) {
+    out.settings.retention = DEFAULT_RETENTION;
+  }
   Object.defineProperty(out, 'dropped', { value: dropped, enumerable: false });
   return out;
 }
@@ -225,9 +229,8 @@ function nextCard(deckId, now = Date.now()) {
     const fresh = cards.filter((c) => c.state === 'new').sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : 1));
     if (fresh.length) return { card: fresh[0] };
   }
-  if (learning.length && learning[0].due <= now + LEARN_AHEAD) return { card: learning[0] };
-  const later = learning.find((c) => dayIndex(c.due) <= di);
-  return { card: null, waitUntil: later ? later.due : null };
+  // 分単位の学習は午前4時をまたぐ場合も指定時刻まで待つ。
+  return { card: null, waitUntil: learning[0]?.due ?? null };
 }
 
 function makeCard(deckId, front, back) {
@@ -332,9 +335,12 @@ const screens = {
     const top = header(deck.name, { right: undoBtn });
     const countLine = `<p class="study-counts"><span class="c-new">${n.new}</span><span class="c-learn">${n.learn}</span><span class="c-review">${n.review}</span></p>`;
     if (!study.card) {
-      const wait = study.waitUntil ? `<p>あと${formatDelay(study.waitUntil - Date.now())}で、もう一度出すカードがあります。</p>
-        <button class="wide" data-act="recheck">確かめる</button>` : '';
-      return `${top}<main class="done">${countLine}<h2>今日の分はおわりです</h2>${wait}
+      const wait = study.waitUntil
+        ? `<h2>次のカードは${new Date(study.waitUntil).toLocaleTimeString('ja-JP', { hour12: false })}</h2>
+          <p>このまま待つと自動で出ます。ほかのデッキに移っても大丈夫です。</p>
+          <button class="wide" data-act="recheck">もう一度確認する</button>`
+        : '<h2>今日の分はおわりです</h2>';
+      return `${top}<main class="done">${countLine}${wait}
         <button class="primary wide" data-act="home">デッキの一覧へ</button></main>`;
     }
     const c = study.card;
@@ -409,12 +415,13 @@ const screens = {
 
   settings() {
     const r = db.settings.retention;
-    const opts = [0.8, 0.85, 0.9, 0.93, 0.95].map((v) => `<option value="${v}"${v === r ? ' selected' : ''}>${Math.round(v * 100)}%</option>`).join('');
+    const opts = RETENTIONS.map((v) => `<option value="${v}"${v === r ? ' selected' : ''}>${Math.round(v * 100)}%</option>`).join('');
     return `${header('設定')}
       <main class="form">
         <label>1日に出す新しいカード（デッキごと）<input id="newPerDay" type="number" inputmode="numeric" min="0" max="999" value="${esc(String(db.settings.newPerDay))}"></label>
         <label>覚えている割合の目標<select id="retention">${opts}</select></label>
-        <p class="hint">高くすると忘れにくくなる代わりに、毎日の復習が増えます。ふつうは90%。</p>
+        <p class="hint">初期設定は93%です。高くすると復習が増えます。次の回答から反映されます。</p>
+        <p class="hint">分単位の復習は、ほかのカードがなくても表示した時間まで待ちます。</p>
         <button class="primary wide" data-act="saveSettings">保存する</button>
 
         <h2>控え</h2>
@@ -468,7 +475,7 @@ const after = {
   },
   study() {
     if (!study.card && study.waitUntil) {
-      const ms = Math.max(1000, study.waitUntil - Date.now() - LEARN_AHEAD + 500);
+      const ms = Math.max(1, study.waitUntil - Date.now());
       study.timer = setTimeout(() => { if (view.name === 'study') pickNext(); }, Math.min(ms, 60 * MIN));
     }
   },
@@ -517,6 +524,8 @@ function undo() {
   db.today = today;
   if (!save()) return;
   study.undo = null;
+  clearTimeout(study.timer);
+  study.waitUntil = null;
   study.card = db.cards[i];
   study.shown = false;
   render();
@@ -710,7 +719,7 @@ const actions = {
   saveSettings() {
     const n = Math.round(Number(val('newPerDay')));
     db.settings.newPerDay = Number.isFinite(n) ? Math.min(999, Math.max(0, n)) : 20;
-    db.settings.retention = Number(val('retention')) || 0.9;
+    db.settings.retention = Number(val('retention')) || DEFAULT_RETENTION;
     if (!save()) return;
     go({ name: 'home' });
   },

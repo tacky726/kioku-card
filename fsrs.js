@@ -74,7 +74,7 @@ function reviewResult(base, now, s, d, ivl) {
 }
 
 // 4つの答え（1 もう一度・2 難しい・3 正解・4 簡単）それぞれの結果を返す。カードは変えない
-export function previewAll(card, now, retention = 0.9) {
+export function previewAll(card, now, retention = 0.93) {
   const base = { reps: (card.reps || 0) + 1, lapses: card.lapses || 0, last: now };
   const out = {};
 
