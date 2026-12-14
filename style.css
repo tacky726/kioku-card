@@ -135,13 +135,39 @@ main { padding: 16px; }
 .deck-actions button { flex: 1; border: 0; border-radius: 0; background: transparent; font-size: 14px; }
 .deck-actions button + button { border-left: 1px solid var(--line); }
 
-.study { padding-bottom: 140px; text-align: center; }
+.study { padding-bottom: 170px; text-align: center; overflow-x: clip; }
+.review-label { margin: 0 0 8px; font-size: 15px; font-weight: 600; color: var(--accent); }
+.peek .card-box { border-color: var(--accent); }
+.last-card { margin-top: 20px; }
+.gesture-hint { font-size: 13px; color: var(--sub); margin: 14px 0 4px; }
+.study-nav, .ratings { display: flex; gap: 8px; }
+.study-nav > button { flex: 1; min-width: 0; padding: 8px 4px; min-height: 50px; }
+.study-nav .big { font-size: 17px; font-weight: 600; }
+@media (prefers-reduced-motion: no-preference) {
+  .card-box.from-right { animation: next-card 210ms ease-out; }
+  .card-box.from-left { animation: last-card 210ms ease-out; }
+  .card-box.reveal { animation: turn-up 190ms ease-out; }
+  .card-box.conceal { animation: turn-down 190ms ease-out; }
+  .reveal .back { animation: open-answer 200ms ease-out; }
+  .answer-bar button:active { transform: scale(.96); }
+}
+@keyframes next-card { from { opacity: .45; transform: translateX(24%); } }
+@keyframes last-card { from { opacity: .45; transform: translateX(-24%); } }
+@keyframes turn-up { from { transform: perspective(800px) rotateX(-13deg) scale(.98); } }
+@keyframes turn-down { from { transform: perspective(800px) rotateX(13deg) scale(.98); } }
+@keyframes open-answer { from { opacity: 0; transform: translateY(-10px); } }
+
 .card-box {
+  width: 100%;
+  touch-action: pan-y pinch-zoom;
+  text-align: center;
+  align-items: stretch;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 16px;
   padding: 28px 18px;
   min-height: 40vh;
+  min-height: clamp(180px, 43svh, 480px);
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -156,7 +182,7 @@ main { padding: 16px; }
   right: 0;
   bottom: 0;
   z-index: 3;
-  display: flex;
+  display: grid;
   gap: 8px;
   max-width: 640px;
   margin: 0 auto;
@@ -164,7 +190,12 @@ main { padding: 16px; }
   background: var(--bg);
   border-top: 1px solid var(--line);
 }
-.answer-bar .big { flex: 1; min-height: 56px; font-size: 18px; }
+@media (max-height: 530px) {
+  .study { padding-top: 6px; }
+  .study .card-box { padding: 12px; min-height: 110px; }
+  .study-nav > button, .answer-bar .rate { min-height: 44px; padding: 3px; }
+  .answer-bar { gap: 4px; padding-top: 4px; }
+}
 .rate {
   flex: 1;
   min-height: 64px;

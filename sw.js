@@ -1,6 +1,6 @@
 // 電波がない時も開けるように、アプリの部品を端末にしまう
 const PREFIX = 'kioku-card-';
-const CACHE = PREFIX + 'v3';
+const CACHE = PREFIX + 'v4';
 const FILES = ['./', './index.html', './style.css', './app.js', './fsrs.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {

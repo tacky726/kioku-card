@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -258,9 +258,9 @@ function deckOptions(selected) {
   return db.decks.map((d) => `<option value="${esc(d.id)}"${d.id === selected ? ' selected' : ''}>${esc(d.name)}</option>`).join('');
 }
 
-function header(title, { back = true, right = '' } = {}) {
+function header(title, { back = true, backLabel = 'もどる', right = '' } = {}) {
   return `<header class="bar">
-    ${back ? '<button class="ghost" data-act="home">‹ もどる</button>' : '<span></span>'}
+    ${back ? `<button class="ghost" data-act="home">‹ ${backLabel}</button>` : '<span></span>'}
     <h1>${esc(title)}</h1>
     <div class="bar-right">${right}</div>
   </header>`;
@@ -268,7 +268,7 @@ function header(title, { back = true, right = '' } = {}) {
 
 // ---------- 画面 ----------
 let view = { name: 'home' };
-let study = null; // { deckId, card, shown, undo, timer }
+let study = null; // peek は直前のカードを読む間だけ使い、出題中の card と shown は保つ。
 
 function go(v) {
   if (study?.timer) clearTimeout(study.timer);
@@ -331,35 +331,46 @@ const screens = {
     const deck = deckById(study.deckId);
     if (!deck) return screens.home();
     const n = counts(deck.id);
-    const undoBtn = `<button class="ghost" data-act="undo"${study.undo ? '' : ' disabled'}>戻す</button>`;
-    const top = header(deck.name, { right: undoBtn });
+    const peek = study.peek;
+    const undoBtn = study.undo && !peek ? '<button class="ghost" data-act="undo">採点を取消</button>' : '';
+    const top = header(deck.name, { backLabel: 'デッキ', right: undoBtn });
     const countLine = `<p class="study-counts"><span class="c-new">${n.new}</span><span class="c-learn">${n.learn}</span><span class="c-review">${n.review}</span></p>`;
-    if (!study.card) {
+    const previous = study.undo ? '<button data-act="previous">‹ 前のカード</button>' : '';
+    if (!peek && !study.card) {
       const wait = study.waitUntil
         ? `<h2>次のカードは${new Date(study.waitUntil).toLocaleTimeString('ja-JP', { hour12: false })}</h2>
           <p>このまま待つと自動で出ます。ほかのデッキに移っても大丈夫です。</p>
           <button class="wide" data-act="recheck">もう一度確認する</button>`
         : '<h2>今日の分はおわりです</h2>';
       return `${top}<main class="done">${countLine}${wait}
+        ${previous && `<div class="last-card">${previous}</div>`}
         <button class="primary wide" data-act="home">デッキの一覧へ</button></main>`;
     }
-    const c = study.card;
-    const face = `<div class="face front">${esc(c.front)}</div>${study.shown ? `<hr class="divider"><div class="face back">${esc(c.back)}</div>` : ''}`;
-    let bar;
-    if (!study.shown) {
-      bar = '<button class="primary big" data-act="show">答えを見る</button>';
-    } else {
+    const c = peek ? study.undo.card : study.card;
+    const shown = peek ? peek.shown : study.shown;
+    const face = `<span class="face front">${esc(c.front)}</span>${shown ? `<span class="divider"></span><span class="face back">${esc(c.back)}</span>` : ''}`;
+    const flip = shown ? '表に戻る' : '答えを見る';
+    const flipAction = shown ? 'hide' : 'show';
+    const nav = peek ? `<button class="primary" data-act="current">${study.card ? '今のカードへ' : '学習に戻る'} ›</button>` : previous;
+    let rates = '';
+    if (shown && !peek) {
       const now = Date.now();
       const p = previewAll(c, now, db.settings.retention);
       const labels = { 1: 'もう一度', 2: '難しい', 3: '正解', 4: '簡単' };
-      bar = [1, 2, 3, 4].map((g) => `<button class="rate r${g}" data-act="rate" data-g="${g}">
+      rates = [1, 2, 3, 4].map((g) => `<button class="rate r${g}" data-act="rate" data-g="${g}">
         <small>${formatDelay(p[g].due - now)}</small><span>${labels[g]}</span></button>`).join('');
     }
-    return `${top}<main class="study">${countLine}
-      <div class="card-box" data-act="${study.shown ? '' : 'show'}">${face}</div>
-      <button class="ghost small" data-act="editCurrent">このカードを直す</button>
+    const hint = peek ? '左にスワイプで学習に戻る' : study.undo ? '右にスワイプで前のカード' : 'タップで表と答えを切り替え';
+    return `${top}<main class="study${peek ? ' peek' : ''}">
+      ${peek ? '<p class="review-label" role="status">前のカードを見直し中</p>' : countLine}
+      <button type="button" class="card-box" data-act="${flipAction}" aria-description="${flip}">${face}</button>
+      <p class="gesture-hint">${hint}</p>
+      ${peek ? '' : '<button class="ghost small" data-act="editCurrent">このカードを直す</button>'}
       </main>
-      <footer class="answer-bar${study.shown ? ' four' : ''}">${bar}</footer>`;
+      <footer class="answer-bar">
+        ${rates ? `<div class="ratings">${rates}</div>` : ''}
+        <div class="study-nav">${!peek ? nav : ''}<button class="${shown || peek ? '' : 'primary'} big" data-act="${flipAction}">${flip}</button>${peek ? nav : ''}</div>
+      </footer>`;
   },
 
   add() {
@@ -474,7 +485,7 @@ const after = {
     }).catch(() => {});
   },
   study() {
-    if (!study.card && study.waitUntil) {
+    if (!study.peek && !study.card && study.waitUntil) {
       const ms = Math.max(1, study.waitUntil - Date.now());
       study.timer = setTimeout(() => { if (view.name === 'study') pickNext(); }, Math.min(ms, 60 * MIN));
     }
@@ -483,27 +494,66 @@ const after = {
 
 // ---------- 学ぶ ----------
 function startStudy(deckId) {
-  study = { deckId, card: null, shown: false, undo: null, timer: null };
+  study = { deckId, card: null, shown: false, peek: null, undo: null, timer: null };
   view = { name: 'study' };
   pickNext();
   window.scrollTo(0, 0);
 }
 
+function drawCard(motion, scroll = 0) {
+  render();
+  window.scrollTo(0, scroll);
+  const box = $app.querySelector('.card-box');
+  if (!box) return;
+  if (motion === 'reveal') {
+    const line = box.querySelector('.divider');
+    const limit = $app.querySelector('.answer-bar').getBoundingClientRect().top;
+    if (line && line.getBoundingClientRect().bottom + 72 > limit) {
+      window.scrollBy(0, line.getBoundingClientRect().top - $app.querySelector('.bar').offsetHeight - 24);
+    }
+  }
+  if (motion) box.classList.add(motion);
+}
+
+function flipCard(shown) {
+  if (blocked || view.name !== 'study' || !(study.peek || study.card)) return;
+  const page = study.peek || study;
+  if (shown === page.shown) return;
+  page.shown = shown;
+  drawCard(shown ? 'reveal' : 'conceal', shown ? window.scrollY : 0);
+}
+
+function previous() {
+  if (blocked || view.name !== 'study' || study.peek || !study.undo) return;
+  clearTimeout(study.timer);
+  study.peek = { shown: false, scroll: window.scrollY };
+  drawCard('from-left');
+}
+
+function current() {
+  if (blocked || view.name !== 'study' || !study.peek) return;
+  const { scroll } = study.peek;
+  study.peek = null;
+  if (!study.card) pickNext();
+  else drawCard('from-right', scroll);
+}
+
 function pickNext() {
+  if (study.peek) return;
   if (study.timer) clearTimeout(study.timer);
   const r = nextCard(study.deckId);
   study.card = r.card;
   study.waitUntil = r.waitUntil;
   study.shown = false;
-  render();
+  drawCard('from-right');
 }
 
 function rate(g) {
   const c = study.card;
-  if (!c || !study.shown) return;
+  if (blocked || view.name !== 'study' || study.peek || !c || !study.shown) return;
   const now = Date.now();
   const res = previewAll(c, now, db.settings.retention)[g];
-  study.undo = { card: { ...c }, today: JSON.parse(JSON.stringify(todayInfo(now))) };
+  const last = { card: { ...c }, today: JSON.parse(JSON.stringify(todayInfo(now))) };
   const wasNew = c.state === 'new';
   const i = db.cards.findIndex((x) => x.id === c.id);
   db.cards[i] = { ...c, ...res };
@@ -511,24 +561,35 @@ function rate(g) {
     const t = todayInfo(now);
     t.newByDeck[c.deckId] = (t.newByDeck[c.deckId] || 0) + 1;
   }
-  if (!save()) return;
+  if (!save()) {
+    db.cards[i] = c;
+    db.today = last.today;
+    return;
+  }
+  study.undo = last;
   pickNext();
 }
 
 function undo() {
-  if (!study?.undo) return;
+  if (blocked || view.name !== 'study' || study.peek || !study?.undo) return;
   const { card, today } = study.undo;
   const i = db.cards.findIndex((x) => x.id === card.id);
   if (i < 0) return;
+  const graded = db.cards[i];
+  const countsBefore = db.today;
   db.cards[i] = card;
   db.today = today;
-  if (!save()) return;
+  if (!save()) {
+    db.cards[i] = graded;
+    db.today = countsBefore;
+    return;
+  }
   study.undo = null;
   clearTimeout(study.timer);
   study.waitUntil = null;
   study.card = db.cards[i];
   study.shown = false;
-  render();
+  drawCard('from-left');
 }
 
 // ---------- 操作 ----------
@@ -631,10 +692,13 @@ function importData(ev) {
 const val = (id) => document.getElementById(id).value;
 
 const actions = {
-  home: () => go({ name: 'home' }),
+  home() {
+    if (view.name === 'edit') return leaveEdit();
+    go(view.from || { name: 'home' });
+  },
   settings: () => go({ name: 'settings' }),
   study: (d) => startStudy(d.id),
-  add: (d) => go({ name: 'add', deckId: d.id }),
+  add: (d) => go({ name: 'add', deckId: d.id, from: view }),
   list: (d) => go({ name: 'list', deckId: d.id, q: '' }),
   edit: (d) => go({ name: 'edit', cardId: d.id, from: view }),
   newDeck() {
@@ -661,14 +725,15 @@ const actions = {
     if (!save()) return;
     render();
   },
-  show() {
-    if (study && study.card && !study.shown) { study.shown = true; render(); }
-  },
+  show: () => flipCard(true),
+  hide: () => flipCard(false),
+  previous,
+  current,
   rate: (d) => rate(Number(d.g)),
   undo,
   recheck: () => pickNext(),
   editCurrent() {
-    if (study?.card) go({ name: 'edit', cardId: study.card.id, from: { name: 'study' } });
+    if (study?.card && !study.peek) go({ name: 'edit', cardId: study.card.id, from: { name: 'study' } });
   },
   addCard() {
     const front = val('front').trim();
@@ -677,7 +742,7 @@ const actions = {
     if (!front) { document.getElementById('status').textContent = '表（問題）を入れてください。'; return; }
     db.cards.push(makeCard(deckId, front, back));
     if (!save()) return;
-    view = { name: 'add', deckId, status: `追加しました（このデッキは${cardsOf(deckId).length}枚）` };
+    view = { name: 'add', deckId, from: view.from, status: `追加しました（このデッキは${cardsOf(deckId).length}枚）` };
     render();
     document.getElementById('front').focus();
   },
@@ -688,7 +753,7 @@ const actions = {
     const base = Date.now();
     cards.forEach(([f, b], i) => { const c = makeCard(deckId, f, b); c.created = base + i; db.cards.push(c); });
     if (!save()) return;
-    view = { name: 'add', deckId, status: `${cards.length}枚追加しました${skipped ? `（読めなかった行${skipped}行）` : ''}` };
+    view = { name: 'add', deckId, from: view.from, status: `${cards.length}枚追加しました${skipped ? `（読めなかった行${skipped}行）` : ''}` };
     render();
   },
   saveCard() {
@@ -699,7 +764,7 @@ const actions = {
     c.back = val('back').trim();
     c.deckId = val('deck');
     if (!save()) return;
-    leaveEdit();
+    leaveEdit(true);
   },
   resetCard() {
     const c = db.cards.find((x) => x.id === view.cardId);
@@ -708,13 +773,13 @@ const actions = {
     db.cards[i] = makeCard(c.deckId, c.front, c.back);
     db.cards[i].id = c.id;
     if (!save()) return;
-    leaveEdit();
+    leaveEdit(true);
   },
   deleteCard() {
     if (!confirm('このカードを消します。元に戻せません。よいですか？')) return;
     db.cards = db.cards.filter((x) => x.id !== view.cardId);
     if (!save()) return;
-    leaveEdit();
+    leaveEdit(true);
   },
   saveSettings() {
     const n = Math.round(Number(val('newPerDay')));
@@ -729,10 +794,11 @@ const actions = {
   },
 };
 
-function leaveEdit() {
+function leaveEdit(changed = false) {
   const from = view.from || { name: 'home' };
   if (from.name === 'study' && study) {
     const c = study.card && db.cards.find((x) => x.id === study.card.id);
+    if (changed && study.undo?.card.id === view.cardId) study.undo = null;
     view = { name: 'study' };
     if (c && c.deckId === study.deckId) { study.card = c; render(); } else pickNext();
     return;
@@ -747,12 +813,77 @@ $app.addEventListener('click', (e) => {
   if (fn) { e.preventDefault(); fn(el.dataset); }
 });
 
+// 横に引いた時だけカードを動かす。縦スクロール・拡大はブラウザーに任せる。
+let drag = null;
+const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+function endDrag(commit) {
+  const { box, dx, direction, id } = drag;
+  drag = null;
+  if (box.hasPointerCapture(id)) box.releasePointerCapture(id);
+  box.style.transform = '';
+  if (dx == null || !box.isConnected) return;
+  // スワイプ後に届くクリックで、意図せず裏返さない。
+  const swallow = (e) => e.stopPropagation();
+  box.addEventListener('click', swallow, { once: true });
+  setTimeout(() => box.removeEventListener('click', swallow), 300);
+  if (commit && dx * direction.sign >= Math.min(76, box.offsetWidth * 0.2)) {
+    direction.move();
+  } else if (!reduceMotion.matches) {
+    box.animate([{ transform: `translateX(${dx * 0.48}px)` }, { transform: 'none' }], { duration: 160, easing: 'ease-out' });
+  }
+}
+
+$app.addEventListener('pointerdown', (e) => {
+  if (drag) endDrag(false);
+  const box = e.target.closest('.card-box');
+  if (!box || !e.isPrimary || e.button !== 0 || e.pointerType === 'mouse' || !study.undo) return;
+  const direction = { sign: study.peek ? -1 : 1, move: study.peek ? current : previous };
+  drag = { id: e.pointerId, box, x: e.clientX, y: e.clientY, dx: null, direction };
+});
+$app.addEventListener('pointermove', (e) => {
+  if (!drag || drag.id !== e.pointerId) return;
+  const { box, x, y } = drag;
+  const dx = e.clientX - x;
+  const dy = e.clientY - y;
+  if (drag.dx == null) {
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 10) return;
+    if (Math.abs(dx) < 1.4 * Math.abs(dy)) { endDrag(false); return; }
+    box.setPointerCapture(e.pointerId);
+    box.classList.remove('reveal', 'conceal', 'from-left', 'from-right');
+  }
+  drag.dx = dx;
+  if (!reduceMotion.matches) box.style.transform = `translateX(${dx * 0.48}px)`;
+});
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  $app.addEventListener(type, (e) => {
+    if (drag?.id === e.pointerId && (type !== 'lostpointercapture' || e.target === drag.box)) {
+      endDrag(type === 'pointerup');
+    }
+  });
+}
+
 document.addEventListener('keydown', (e) => {
-  if (view.name !== 'study' || !study?.card) return;
+  if (blocked || view.name !== 'study' || e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
-  if (!study.shown && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); actions.show(); return; }
-  if (study.shown && /^[1-4]$/.test(e.key)) { e.preventDefault(); rate(Number(e.key)); }
-  if (study.shown && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); rate(3); }
+  if (e.repeat && [' ', 'Enter', 'ArrowLeft', 'ArrowRight', 'Escape', '1','2','3','4'].includes(e.key)) {
+    e.preventDefault();
+    return;
+  }
+  if (e.key === 'ArrowLeft') { e.preventDefault(); previous(); return; }
+  if (e.key === 'ArrowRight') { e.preventDefault(); current(); return; }
+  if (!study.peek && !study.card) return;
+  const page = study.peek || study;
+  if (e.key === 'Escape') {
+    if (page.shown) actions.hide();
+    else if (study.peek) current();
+    return;
+  }
+  if (!study.peek && study.shown && /^[1-4]$/.test(e.key)) { e.preventDefault(); rate(Number(e.key)); }
+  if ((e.key === ' ' || e.key === 'Enter') && e.target.tagName !== 'BUTTON') {
+    e.preventDefault();
+    if (study.peek || !page.shown) flipCard(!page.shown);
+    else rate(3);
+  }
 });
 
 // 日付が変わった後や、ほかのアプリから戻った時に数え直す
