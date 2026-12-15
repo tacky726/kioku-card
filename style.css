@@ -299,3 +299,9 @@ summary { cursor: pointer; color: var(--accent); min-height: 44px; display: flex
 @media (prefers-color-scheme: dark) {
   .quick button, .daily-heading b, .session + .review-label { color: #81d5c9; }
 }
+.pace { margin-bottom: 12px; }
+.week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 10px 0; text-align: center; font-size: 13px; }
+.week > div:last-child { font-weight: 700; }
+.track { display: flex; align-items: flex-end; width: 60%; height: 38px; background: var(--bg); margin: 4px auto; border-radius: 5px; overflow: hidden; }
+.track i { display: block; width: 100%; background: var(--new); border-radius: 4px; }
+.met .track i { background: var(--review); }

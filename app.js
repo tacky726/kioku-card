@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -42,7 +42,8 @@ function freshDb() {
   return {
     app: 'kioku-card',
     version: 2,
-    settings: { newPerDay: 20, retention: DEFAULT_RETENTION, mix: true },
+    pace: { start: dayIndex(Date.now()), days: {} },
+    settings: { goal: 20, newPerDay: 20, retention: DEFAULT_RETENTION, mix: true },
     lastBackup: null,
     decks: [],
     cards: [],
@@ -74,6 +75,7 @@ function cleanSettings(x) {
   const f = freshDb().settings;
   if (!x || typeof x !== 'object') return f;
   return {
+    goal: count(x.goal) ? Math.min(x.goal, 9999) : f.goal,
     newPerDay: Number.isInteger(x.newPerDay) ? Math.min(999, Math.max(0, x.newPerDay)) : f.newPerDay,
     mix: x.mix !== false,
     retention: RETENTIONS.includes(x.retention) ? x.retention : f.retention,
@@ -107,6 +109,7 @@ function normalize(d) {
     settings: cleanSettings(d.settings),
     lastBackup: num(d.lastBackup) ?? null,
     today: cleanToday(d.today),
+    pace: cleanPace(d.pace, cards),
     decks,
     cards,
   };
@@ -303,6 +306,51 @@ function progress(cards, now) {
     mastery: percent(reviewStage, cards.length), accuracy: percent(hits, attempts) };
 }
 
+// 採点した日ごとにカードIDを1回だけ数える。午前4時を学習日の境目にする。
+function cleanPace(data, cards, day = dayIndex(Date.now())) {
+  const start = Number.isSafeInteger(data?.start) ? Math.min(day, data.start) : day;
+  const days = {};
+  for (let i = day - 6; i <= day; i++) {
+    const ids = data?.days?.[i];
+    if (Array.isArray(ids)) days[i] = [...new Set(ids.filter(okId))];
+  }
+  // 旧版の最終回答時刻から確かめられる当日分だけを引き継ぐ。
+  if (!data) days[day] = cards.filter(c => c.state !== 'new' && c.last && dayIndex(c.last) === day).map(c => c.id);
+  return { start, days };
+}
+
+function recordPace(id, now) {
+  const day = dayIndex(now);
+  const days = {};
+  for (let i = day - 6; i <= day; i++) if (db.pace.days[i]) days[i] = db.pace.days[i];
+  const ids = days[day] || [];
+  if (!ids.includes(id)) days[day] = [...ids, id];
+  db.pace = { start: Math.min(day, db.pace.start), days };
+}
+
+function pacePanel(now) {
+  const day = dayIndex(now);
+  const goal = db.settings.goal;
+  const week = Array.from({length: 7}, (_, i) => {
+    const date = day - 6 + i;
+    const label = i === 6 ? '今日' : '日月火水木金土'[new Date(date * DAY).getUTCDay()];
+    return { label, n: date < db.pace.start ? null : db.pace.days[date]?.length || 0 };
+  });
+  const today = week[6].n;
+  const recorded = week.filter(x => x.n !== null);
+  const mean = recorded.reduce((sum, x) => sum + x.n, 0) / recorded.length;
+  const high = Math.max(goal, ...recorded.map(x => x.n));
+  return `<section class="daily pace" aria-label="学習ペース">
+    <div class="daily-heading"><strong>今日 <b id="pace-count">${today}</b> / ${goal}枚</strong>
+      <small>${today >= goal ? '目安に到達' : '目安まであと' + (goal - today) + '枚'}</small></div>
+    <div class="week">${week.map(x => `<div class="${x.n >= goal ? 'met' : ''}">
+      <span>${x.n ?? '—'}</span><div class="track"><i style="height:${100 * (x.n || 0) / high}%"></i></div>
+      <span>${x.label}</span></div>`).join('')}</div>
+    <small>直近7日 ・ 記録${recorded.length}日中${recorded.filter(x=>x.n>0).length}日学習 ・ 平均${Number(mean.toFixed(1))}枚/日</small>
+    <small>同じカードは1日1枚。目安は設定で変更できます。</small>
+  </section>`;
+}
+
 function overview(now) {
   const p = progress(db.cards, now);
   const next = p.waiting ? '次は ' + new Date(p.waiting).toLocaleTimeString('ja-JP', {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) : '';
@@ -478,7 +526,7 @@ const screens = {
         ${loadProblem ? `<div class="notice">保存データの一部が読めませんでした。元のデータは端末に別の名前で残してあります。控えのファイルがあれば設定から読み込んでください。</div>` : ''}
         ${needBackup ? `<div class="notice">控えを${db.lastBackup ? `${BACKUP_WARN_DAYS}日以上` : 'まだ'}取っていません。
           <button data-act="exportData">いま書き出す</button></div>` : ''}
-        ${db.cards.length ? overview(now) : ''}
+        ${db.cards.length ? pacePanel(now) + overview(now) : ''}
         ${db.decks.length ? `<p class="legend"><span class="c-new">新しい</span><span class="c-learn">学習中</span><span class="c-review">復習</span></p>
           <ul class="decks">${decks}</ul>` : '<p class="empty">まずはデッキ（カードの束）を作りましょう。</p>'}
         <button class="primary wide" data-act="newDeck">＋ 新しいデッキ</button>
@@ -492,7 +540,7 @@ const screens = {
     const n = all ? progress(db.cards, Date.now()) : counts(deck.id);
     const peek = study.peek;
     const undoBtn = study.undo && !peek ? '<button class="ghost" data-act="undo">採点を取消</button>' : '';
-    const top = header(deck.name, { backLabel: 'デッキ', right: undoBtn });
+    const top = header(deck.name, { backLabel: all ? 'ホーム' : 'デッキ', right: undoBtn });
     const active = peek ? study.undo.card : study.card;
     const clock = study.end && (active || study.waitUntil) ? '<b id="clock">' + clockLabel() + '</b>' : '';
     const countLine = all ? `<p class="session">${clock}<span>${study.answered}回答 ・ 復習残り ${n.ready}枚</span></p>
@@ -593,6 +641,8 @@ const screens = {
     const opts = RETENTIONS.map((v) => `<option value="${v}"${v === r ? ' selected' : ''}>${Math.round(v * 100)}%</option>`).join('');
     return `${header('設定')}
       <main class="form">
+        <label>1日の学習の目安（全科目）<input id="goal" type="number" inputmode="numeric" min="1" max="9999" value="${db.settings.goal}"></label>
+        <p class="hint">午前4時から翌朝4時までに採点したカードを、重複を除いて数えます。苦手の練習は含みません。平均には記録開始後の休んだ日と今日を含めます。目安は出題数や復習予定に影響しません。</p>
         <label>1日に出す新しいカード（デッキごと）<input id="newPerDay" type="number" inputmode="numeric" min="0" max="999" value="${esc(String(db.settings.newPerDay))}"></label>
         <label>出題順<select id="order">
           <option value="mix"${db.settings.mix ? ' selected' : ''}>ほどよく混ぜる</option>
@@ -732,18 +782,20 @@ function rate(g) {
   if (blocked || view.name !== 'study' || study.peek || !c || !study.shown) return;
   const now = Date.now();
   const res = previewAll(c, now, db.settings.retention)[g];
-  const last = { card: { ...c }, today: JSON.parse(JSON.stringify(todayInfo(now))) };
+  const last = { card: { ...c }, pace: db.pace, today: JSON.parse(JSON.stringify(todayInfo(now))) };
   const wasNew = c.state === 'new';
   const i = db.cards.findIndex((x) => x.id === c.id);
   db.cards[i] = { ...c, ...res,
     attempts: (c.attempts || 0) + 1, hits: (c.hits || 0) + (g > 1 ? 1 : 0),
     recent: ((c.recent || '') + g).slice(-5) };
+  recordPace(c.id, now);
   if (wasNew) {
     const t = todayInfo(now);
     t.newByDeck[c.deckId] = (t.newByDeck[c.deckId] || 0) + 1;
   }
   if (!save()) {
     db.cards[i] = c;
+    db.pace = last.pace;
     db.today = last.today;
     return;
   }
@@ -759,11 +811,14 @@ function undo() {
   if (i < 0) return;
   const graded = db.cards[i];
   const countsBefore = db.today;
+  const paceBefore = db.pace;
+  db.pace = study.undo.pace;
   db.cards[i] = card;
   db.today = today;
   if (!save()) {
     db.cards[i] = graded;
     db.today = countsBefore;
+    db.pace = paceBefore;
     return;
   }
   study.answered--;
@@ -977,6 +1032,9 @@ const actions = {
     leaveEdit(true);
   },
   saveSettings() {
+    const goal = Number(val('goal'));
+    if (!Number.isInteger(goal) || goal < 1 || goal > 9999) { alert('目安は1〜9999枚で入力してください。'); return; }
+    db.settings.goal = goal;
     const n = Math.round(Number(val('newPerDay')));
     db.settings.newPerDay = Number.isFinite(n) ? Math.min(999, Math.max(0, n)) : 20;
     db.settings.mix = val('order') === 'mix';
