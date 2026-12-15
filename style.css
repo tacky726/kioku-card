@@ -255,3 +255,47 @@ summary { cursor: pointer; color: var(--accent); min-height: 44px; display: flex
 .cr-front { grid-area: front; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cr-back { grid-area: back; color: var(--sub); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cr-due { grid-area: due; align-self: center; color: var(--sub); font-size: 12px; padding-left: 8px; }
+
+/* 全科目の入口と科目別の進捗 */
+.daily {
+  margin: 0 0 18px;
+  padding: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.daily-heading, .quick, .shortcuts, .session {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.daily-heading b { color: var(--accent); font-size: 26px; }
+.daily small { display: block; font-size: 13px; color: var(--sub); line-height: 1.6; }
+.daily button { padding: 10px 5px; }
+.shortcuts { margin-top: 8px; }
+.shortcuts button, .quick button { flex: 1; }
+.quick { margin: 14px 0 6px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 15px; }
+.quick button { font-weight: 600; color: var(--accent); }
+.session { font-size: 14px; justify-content: center; margin: 0 0 8px; color: var(--sub); font-variant-numeric: tabular-nums; }
+#clock { color: var(--text); }
+.stats h2 { margin: 0 0 14px; font-size: 17px; }
+.metrics { display: grid; grid-template-columns: repeat(3, 1fr); font-size: 13px; color: var(--sub); text-align: center; }
+.metrics b { display: block; margin-top: 4px; font-size: 21px; color: var(--text); }
+.stats progress { display: block; width: 100%; accent-color: var(--accent); height: 10px; margin: 12px 0; }
+.review-label, .deck-name, button.wide { overflow-wrap: anywhere; }
+@media (max-width: 359px) {
+  .deck-actions button { padding-inline: 3px; }
+  .daily { padding: 10px; }
+  .metrics { font-size: 12px; }
+}
+.stats progress { appearance: none; border: 0; border-radius: 5px; overflow: hidden; background: var(--line); }
+.stats progress::-webkit-progress-bar { background: var(--line); }
+.stats progress::-webkit-progress-value { background: var(--accent); border-radius: 5px; }
+.stats progress::-moz-progress-bar { background: var(--accent); }
+@media (prefers-color-scheme: dark) {
+  .quick button, .daily-heading b, .session + .review-label { color: #81d5c9; }
+}

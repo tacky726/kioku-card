@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -62,6 +62,11 @@ function cleanCard(c) {
     created: num(c.created) ?? 0, reps: count(c.reps), lapses: count(c.lapses), step: count(c.step) };
   for (const k of ['s', 'd', 'last', 'ivl']) if (num(c[k]) !== undefined) out[k] = c[k];
   if (out.state !== 'new' && (out.s === undefined || out.d === undefined)) { out.state = 'new'; out.due = 0; }
+  if (count(c.attempts)) {
+    out.attempts = count(c.attempts);
+    out.hits = Math.min(out.attempts, count(c.hits));
+    out.recent = typeof c.recent === 'string' && /^[1-4]{1,5}$/.test(c.recent) ? c.recent : '';
+  }
   return out;
 }
 
@@ -230,7 +235,7 @@ function mixedNew(fresh, studied) {
   return fresh[start + Math.floor(Math.random() * (end - start))];
 }
 
-function nextCard(deckId, now = Date.now()) {
+function nextCard(deckId, now = Date.now(), includeNew = true) {
   const di = dayIndex(now);
   const cards = cardsOf(deckId);
   const learning = cards.filter(isLearning).sort(byDue);
@@ -243,7 +248,7 @@ function nextCard(deckId, now = Date.now()) {
     const group = reviews.filter((c) => dayIndex(c.due) === oldest);
     return { card: group[Math.floor(Math.random() * group.length)] };
   }
-  if (newLeft(deckId) > 0) {
+  if (includeNew && newLeft(deckId) > 0) {
     const fresh = cards.filter((c) => c.state === 'new').sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : 1));
     if (fresh.length) {
       const card = db.settings.mix && fresh.length > 1
@@ -253,6 +258,92 @@ function nextCard(deckId, now = Date.now()) {
   }
   // 分単位の学習は午前4時をまたぐ場合も指定時刻まで待つ。
   return { card: null, waitUntil: learning[0]?.due ?? null };
+}
+
+// 全科目では期限を優先。同じ優先度なら直前の次の科目から一巡する。
+function acrossDecks(now, lastDeck, includeNew) {
+  const start = db.decks.findIndex(d => d.id === lastDeck) + 1;
+  const order = db.decks.slice(start).concat(db.decks.slice(0, start));
+  let best = null, waitUntil = null;
+  for (const d of order) {
+    const r = nextCard(d.id, now, includeNew);
+    if (!r.card) {
+      if (r.waitUntil && (!waitUntil || r.waitUntil < waitUntil)) waitUntil = r.waitUntil;
+      continue;
+    }
+    const priority = c => isLearning(c) ? -Infinity : c.state === 'new' ? Infinity : dayIndex(c.due);
+    if (!best || priority(r.card) < priority(best)) best = r.card;
+  }
+  return best ? { card: best } : { card: null, waitUntil };
+}
+
+// 旧版に残る復習失敗数は、新しい5回分がそろうまで補助として使う。
+function isWeak(c) {
+  const recent = c.recent || '';
+  return (recent.match(/1/g) || []).length >= 2 || (recent.length < 5 && c.lapses >= 2);
+}
+
+function progress(cards, now) {
+  let reviewStage = 0, attempts = 0, hits = 0, ready = 0, waiting = 0, fresh = 0, weak = 0;
+  const day = dayIndex(now);
+  for (const c of cards) {
+    if (c.state === 'review') {
+      reviewStage++;
+      if (dayIndex(c.due) <= day) ready++;
+    } else if (isLearning(c)) {
+      if (c.due <= now) ready++;
+      else waiting = waiting ? Math.min(waiting, c.due) : c.due;
+    } else fresh++;
+    attempts += c.attempts || 0;
+    hits += c.hits || 0;
+    if (isWeak(c)) weak++;
+  }
+  const percent = (a, b) => b ? Math.round(100 * a / b) + '%' : '—';
+  return { ready, waiting, weak, fresh, reviewStage, attempts, hits,
+    mastery: percent(reviewStage, cards.length), accuracy: percent(hits, attempts) };
+}
+
+function overview(now) {
+  const p = progress(db.cards, now);
+  const next = p.waiting ? '次は ' + new Date(p.waiting).toLocaleTimeString('ja-JP', {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) : '';
+  return `<section class="daily" aria-label="全科目">
+    <div class="daily-heading"><strong>いま復習できる <b>${p.ready}</b> 枚</strong><small>${next}</small></div>
+    <button class="primary wide" data-act="allReview">全科目まとめて復習</button>
+    <div class="shortcuts">
+      <button data-act="weak">苦手カード <b>${p.weak}</b>枚</button>
+      <button data-act="stats">学習状況 ›</button>
+    </div>
+    <div class="quick"><strong>スキマ時間</strong>
+      ${[5,10,20].map(m=>`<button data-act="quick" data-minutes="${m}">${m}分</button>`).join('')}
+    </div>
+    <small>時間を選ぶと、復習のあとに新しいカードも出ます。</small>
+  </section>`;
+}
+
+function statsRow(title, cards, now) {
+  const p = progress(cards, now);
+  return `<section class="daily stats"><h2>${esc(title)}</h2>
+    <div class="metrics"><span>習得率<b>${p.mastery}</b></span><span>正答率<b>${p.accuracy}</b></span><span>今の復習残り<b>${p.ready}枚</b></span></div>
+    <progress value="${p.reviewStage}" max="${cards.length || 1}" aria-label="復習段階の割合"></progress>
+    <small>全${cards.length}枚 ・ 復習段階 ${p.reviewStage} ・ 未習 ${p.fresh} ・ 苦手 ${p.weak}</small>
+    <small>正答 ${p.hits}回 ／ 採点 ${p.attempts}回</small></section>`;
+}
+
+function clockLabel() {
+  const secs = Math.max(0, Math.ceil((study.end - Date.now()) / 1000));
+  if (!secs) return '時間です。この1枚で終了';
+  return '残り ' + Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
+}
+
+function tickClock() {
+  const el = document.getElementById('clock');
+  if (!el || blocked || view.name !== 'study') return;
+  el.textContent = clockLabel();
+  if (Date.now() >= study.end) {
+    if (!study.card && !study.peek) pickNext();
+    return;
+  }
+  study.tick = setTimeout(tickClock, Math.min(1000, study.end - Date.now()));
 }
 
 function makeCard(deckId, front, back) {
@@ -299,7 +390,11 @@ function go(v) {
   window.scrollTo(0, 0);
 }
 
+let refreshHome;
 function render() {
+  clearTimeout(refreshHome);
+  clearTimeout(study?.tick);
+  clearTimeout(study?.timer);
   if (blocked) {
     keepDraft();
     $app.innerHTML = `${header('きおくカード', { back: false })}<main class="done">
@@ -314,6 +409,46 @@ function render() {
 }
 
 const screens = {
+  stats() {
+    const now = Date.now();
+    return `${header('学習状況')}<main>
+      ${statsRow('全科目', db.cards, now)}
+      <p class="hint">習得率は全カードのうち復習段階に進んでいる割合です。正答率はこの版からの採点で「難しい」「正解」「簡単」を正答とします。未採点は「—」です。復習残りは今すぐ解ける枚数です。</p>
+      ${db.decks.map(d=>statsRow(d.name, cardsOf(d.id), now)).join('')}
+    </main>`;
+  },
+
+  weak() {
+    const cards = db.cards.filter(isWeak);
+    return `${header('苦手カード')}<main>
+      <p class="hint">直近5回の採点で「もう一度」が2回以上のカードです。5回分がそろうまでは、これまでに復習で2回以上忘れたカードも含めます。</p>
+      ${cards.length ? `<button class="primary wide" data-act="drill">全${cards.length}枚を練習する</button>
+        <p class="hint">練習は採点せず、復習予定と正答率を変えません。</p>
+        ${db.decks.map(d=>{
+          const n = cards.filter(c=>c.deckId===d.id).length;
+          return n ? `<button class="wide" data-act="drill" data-id="${esc(d.id)}">${esc(d.name)}　${n}枚</button>` : '';
+        }).join('')}` : '<p class="empty">今は苦手カードがありません。</p>'}
+    </main>`;
+  },
+
+  drill() {
+    const card = view.cards[view.index];
+    const top = header('苦手の練習', { backLabel:'苦手' });
+    if (!card) return `${top}<main class="done"><h2>${view.cards.length}枚の練習が終わりました</h2>
+      <button class="primary wide" data-act="againDrill">もう一周する</button>
+      <button class="wide" data-act="finishDrill">ホームへ</button></main>`;
+    const flip = view.shown ? '表に戻る' : '答えを見る';
+    return `${top}<main class="study">
+      <p class="review-label">${esc(deckById(card.deckId)?.name)}　${view.index+1} / ${view.cards.length}</p>
+      <button class="card-box" data-act="flipDrill"><span class="face front">${esc(card.front)}</span>
+        ${view.shown ? `<span class="divider"></span><span class="face back">${esc(card.back)}</span>` : ''}</button>
+      <p class="hint">採点なし ・ 復習予定は変わりません</p>
+      </main><footer class="answer-bar"><div class="study-nav">
+        <button class="${view.shown?'':'primary'}" data-act="flipDrill">${flip}</button>
+        ${view.shown?'<button class="primary" data-act="nextDrill">次へ ›</button>':''}</div></footer>`;
+  },
+
+
   home() {
     const now = Date.now();
     const needBackup = db.cards.length > 0 && (!db.lastBackup || now - db.lastBackup > BACKUP_WARN_DAYS * DAY);
@@ -343,6 +478,7 @@ const screens = {
         ${loadProblem ? `<div class="notice">保存データの一部が読めませんでした。元のデータは端末に別の名前で残してあります。控えのファイルがあれば設定から読み込んでください。</div>` : ''}
         ${needBackup ? `<div class="notice">控えを${db.lastBackup ? `${BACKUP_WARN_DAYS}日以上` : 'まだ'}取っていません。
           <button data-act="exportData">いま書き出す</button></div>` : ''}
+        ${db.cards.length ? overview(now) : ''}
         ${db.decks.length ? `<p class="legend"><span class="c-new">新しい</span><span class="c-learn">学習中</span><span class="c-review">復習</span></p>
           <ul class="decks">${decks}</ul>` : '<p class="empty">まずはデッキ（カードの束）を作りましょう。</p>'}
         <button class="primary wide" data-act="newDeck">＋ 新しいデッキ</button>
@@ -350,20 +486,26 @@ const screens = {
   },
 
   study() {
-    const deck = deckById(study.deckId);
+    const all = study.deckId === null;
+    const deck = all ? { name: study.end ? study.minutes + '分の学習' : '全科目の復習' } : deckById(study.deckId);
     if (!deck) return screens.home();
-    const n = counts(deck.id);
+    const n = all ? progress(db.cards, Date.now()) : counts(deck.id);
     const peek = study.peek;
     const undoBtn = study.undo && !peek ? '<button class="ghost" data-act="undo">採点を取消</button>' : '';
     const top = header(deck.name, { backLabel: 'デッキ', right: undoBtn });
-    const countLine = `<p class="study-counts"><span class="c-new">${n.new}</span><span class="c-learn">${n.learn}</span><span class="c-review">${n.review}</span></p>`;
+    const active = peek ? study.undo.card : study.card;
+    const clock = study.end && (active || study.waitUntil) ? '<b id="clock">' + clockLabel() + '</b>' : '';
+    const countLine = all ? `<p class="session">${clock}<span>${study.answered}回答 ・ 復習残り ${n.ready}枚</span></p>
+      ${active ? `<p class="review-label">${esc(deckById(active.deckId)?.name)} ・ ${active.state === 'new' ? '新規' : '復習'}</p>` : ''}` : `<p class="study-counts"><span class="c-new">${n.new}</span><span class="c-learn">${n.learn}</span><span class="c-review">${n.review}</span></p>`;
     const previous = study.undo ? '<button data-act="previous">‹ 前のカード</button>' : '';
     if (!peek && !study.card) {
-      const wait = study.waitUntil
+      const wait = study.end && Date.now() >= study.end
+        ? `<h2>${study.minutes}分の学習が終わりました</h2><p>おつかれさまでした。</p>`
+        : study.waitUntil
         ? `<h2>次のカードは${new Date(study.waitUntil).toLocaleTimeString('ja-JP', { hour12: false })}</h2>
           <p>このまま待つと自動で出ます。ほかのデッキに移っても大丈夫です。</p>
           <button class="wide" data-act="recheck">もう一度確認する</button>`
-        : '<h2>今日の分はおわりです</h2>';
+        : all ? '<h2>今できる分はおわりです</h2>' : '<h2>今日の分はおわりです</h2>';
       return `${top}<main class="done">${countLine}${wait}
         ${previous && `<div class="last-card">${previous}</div>`}
         <button class="primary wide" data-act="home">デッキの一覧へ</button></main>`;
@@ -495,6 +637,12 @@ function cardRows(deckId, q) {
 }
 
 const after = {
+  home() {
+    const p = progress(db.cards, Date.now());
+    const boundary = new Date();
+    boundary.setHours(boundary.getHours() < 4 ? 4 : 28, 0, 0, 0);
+    refreshHome = setTimeout(render, Math.max(50, Math.min(p.waiting || Infinity, +boundary) - Date.now() + 30));
+  },
   add() { restoreDraft(); },
   edit() { restoreDraft(); },
   list() {
@@ -512,6 +660,7 @@ const after = {
     }).catch(() => {});
   },
   study() {
+    if (study.end && document.getElementById('clock')) study.tick = setTimeout(tickClock, 0);
     if (!study.peek && !study.card && study.waitUntil) {
       const ms = Math.max(1, study.waitUntil - Date.now());
       study.timer = setTimeout(() => { if (view.name === 'study') pickNext(); }, Math.min(ms, 60 * MIN));
@@ -520,8 +669,8 @@ const after = {
 };
 
 // ---------- 学ぶ ----------
-function startStudy(deckId) {
-  study = { deckId, card: null, shown: false, peek: null, undo: null, timer: null };
+function startStudy(deckId, minutes = 0) {
+  study = { deckId, minutes, end: minutes ? Date.now() + minutes * MIN : 0, answered: 0, card: null, shown: false, peek: null, undo: null, timer: null };
   view = { name: 'study' };
   pickNext();
   window.scrollTo(0, 0);
@@ -568,7 +717,10 @@ function current() {
 function pickNext() {
   if (study.peek) return;
   if (study.timer) clearTimeout(study.timer);
-  const r = nextCard(study.deckId);
+  const now = Date.now();
+  const r = study.end && now >= study.end ? { card: null }
+    : study.deckId === null ? acrossDecks(now, study.undo?.card.deckId, Boolean(study.end))
+    : nextCard(study.deckId, now);
   study.card = r.card;
   study.waitUntil = r.waitUntil;
   study.shown = false;
@@ -583,7 +735,9 @@ function rate(g) {
   const last = { card: { ...c }, today: JSON.parse(JSON.stringify(todayInfo(now))) };
   const wasNew = c.state === 'new';
   const i = db.cards.findIndex((x) => x.id === c.id);
-  db.cards[i] = { ...c, ...res };
+  db.cards[i] = { ...c, ...res,
+    attempts: (c.attempts || 0) + 1, hits: (c.hits || 0) + (g > 1 ? 1 : 0),
+    recent: ((c.recent || '') + g).slice(-5) };
   if (wasNew) {
     const t = todayInfo(now);
     t.newByDeck[c.deckId] = (t.newByDeck[c.deckId] || 0) + 1;
@@ -593,6 +747,7 @@ function rate(g) {
     db.today = last.today;
     return;
   }
+  study.answered++;
   study.undo = last;
   pickNext();
 }
@@ -611,6 +766,7 @@ function undo() {
     db.today = countsBefore;
     return;
   }
+  study.answered--;
   study.undo = null;
   clearTimeout(study.timer);
   study.waitUntil = null;
@@ -725,6 +881,18 @@ const actions = {
   },
   settings: () => go({ name: 'settings' }),
   study: (d) => startStudy(d.id),
+  allReview: () => startStudy(null),
+  quick: d => startStudy(null, Number(d.minutes)),
+  stats: () => go({ name: 'stats' }),
+  weak: () => go({ name: 'weak' }),
+  drill(d) {
+    const cards = db.cards.filter(c => isWeak(c) && (!d.id || d.id === c.deckId));
+    go({ name: 'drill', cards, index: 0, shown: false, from: view });
+  },
+  flipDrill: () => { view.shown = !view.shown; drawCard(view.shown ? 'reveal' : 'conceal'); },
+  nextDrill: () => go({ ...view, index: view.index + 1, shown: false }),
+  againDrill: () => go({ ...view, index: 0, shown: false }),
+  finishDrill: () => go({ name: 'home' }),
   add: (d) => go({ name: 'add', deckId: d.id, from: view }),
   list: (d) => go({ name: 'list', deckId: d.id, q: '' }),
   edit: (d) => go({ name: 'edit', cardId: d.id, from: view }),
@@ -828,7 +996,7 @@ function leaveEdit(changed = false) {
     const c = study.card && db.cards.find((x) => x.id === study.card.id);
     if (changed && study.undo?.card.id === view.cardId) study.undo = null;
     view = { name: 'study' };
-    if (c && c.deckId === study.deckId) { study.card = c; render(); } else pickNext();
+    if (c && (study.deckId === null || c.deckId === study.deckId) && !(changed && c.state === 'new' && study.deckId === null)) { study.card = c; render(); } else pickNext();
     return;
   }
   go(from);
@@ -864,7 +1032,7 @@ function endDrag(commit) {
 $app.addEventListener('pointerdown', (e) => {
   if (drag) endDrag(false);
   const box = e.target.closest('.card-box');
-  if (!box || !e.isPrimary || e.button !== 0 || e.pointerType === 'mouse' || !study.undo) return;
+  if (view.name !== 'study' || !box || !e.isPrimary || e.button !== 0 || e.pointerType === 'mouse' || !study.undo) return;
   const direction = { sign: study.peek ? -1 : 1, move: study.peek ? current : previous };
   drag = { id: e.pointerId, box, x: e.clientX, y: e.clientY, dx: null, direction };
 });
@@ -891,7 +1059,13 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 }
 
 document.addEventListener('keydown', (e) => {
-  if (blocked || view.name !== 'study' || e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
+  if (blocked || e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
+  if (view.name === 'drill' && view.cards[view.index] && e.target.tagName !== 'BUTTON' && [' ', 'Enter'].includes(e.key)) {
+    e.preventDefault();
+    if (!e.repeat) view.shown ? actions.nextDrill() : actions.flipDrill();
+    return;
+  }
+  if (view.name !== 'study') return;
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
   if (e.repeat && [' ', 'Enter', 'ArrowLeft', 'ArrowRight', 'Escape', '1','2','3','4'].includes(e.key)) {
     e.preventDefault();
@@ -917,7 +1091,8 @@ document.addEventListener('keydown', (e) => {
 // 日付が変わった後や、ほかのアプリから戻った時に数え直す
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  if (view.name === 'home') render();
+  if (['home','stats'].includes(view.name)) render();
+  if (view.name === 'study' && study?.card && study.end) { clearTimeout(study.tick); tickClock(); }
   if (view.name === 'study' && !study?.card) pickNext();
 });
 
