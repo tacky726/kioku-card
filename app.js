@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.4.1';
+const APP_VERSION = '1.4.2';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -526,6 +526,15 @@ const screens = {
         ${loadProblem ? `<div class="notice">保存データの一部が読めませんでした。元のデータは端末に別の名前で残してあります。控えのファイルがあれば設定から読み込んでください。</div>` : ''}
         ${needBackup ? `<div class="notice">控えを${db.lastBackup ? `${BACKUP_WARN_DAYS}日以上` : 'まだ'}取っていません。
           <button data-act="exportData">いま書き出す</button></div>` : ''}
+        <div id="newVersion" hidden class="daily">新しい版があります。学習記録はこのまま使えます。
+          <button data-act="reloadApp">新しい版を開く</button></div>
+        ${!db.cards.length && !db.decks.length && !loadProblem ? `<section class="daily">
+          <h2>暗記帳を引き継ぐ</h2>
+          <p class="hint">Chromeなどで勉強していた方は、元の画面の「設定」から「控えを書き出す」を選んで保存してください。ここでそのファイルを選ぶと、カード・学習履歴・設定が移ります。</p>
+          <button class="primary wide" data-act="chooseBackup">控えから引き継ぐ</button>
+          <input type="file" id="transferFile" hidden style="display:none" accept="application/json,.json">
+          <p class="meta">きおくカード ${APP_VERSION} ・ 自動同期はありません</p>
+        </section>` : ''}
         ${db.cards.length ? pacePanel(now) + overview(now) : ''}
         ${db.decks.length ? `<p class="legend"><span class="c-new">新しい</span><span class="c-learn">学習中</span><span class="c-review">復習</span></p>
           <ul class="decks">${decks}</ul>` : '<p class="empty">まずはデッキ（カードの束）を作りましょう。</p>'}
@@ -658,16 +667,19 @@ const screens = {
         <p class="hint">データはこの iPhone の中だけにあります。機種変更や Safari のデータ消去に備えて、ときどき書き出して「ファイル」や iCloud Drive に置いてください。</p>
         <p class="meta">最後に書き出した日：${db.lastBackup ? esc(fmtDate(db.lastBackup)) : 'まだ'}　カード：${db.cards.length}枚</p>
         <button class="wide" data-act="exportData">控えを書き出す</button>
+        <p class="hint">教材を追加するときは、同じIDのカードとデッキをそのまま残します。別の画面の控えから設定や日別実績も移す場合は、空の画面で「控えから引き継ぐ」を使ってください。</p>
         <label class="file-label">控えを読み込む
           <select id="importMode">
-            <option value="merge">今のデータに足す（同じカードは控えの方にする）</option>
+            <option value="merge">足りないカードだけ追加（履歴を保持）</option>
             <option value="replace">今のデータを全部置き換える</option>
           </select>
           <input id="importFile" type="file" accept="application/json,.json">
         </label>
         <p class="meta" id="persist"></p>
         <p class="meta">カードはこの端末のブラウザーの中だけに保存され、どこにも送りません。アプリを配っている GitHub は、ほかのサイトと同じく開いた時の記録（IP アドレスなど）を残します。書き出した控えは、渡した相手に中身が見えます。</p>
-        <p class="meta">きおくカード ${APP_VERSION}</p>
+        <p class="meta">きおくカード ${APP_VERSION} ・ ${window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone ? 'ホーム画面版' : 'ブラウザ版'}</p>
+        <button class="wide" data-act="checkUpdate">更新を確認</button>
+        <p id="updateStatus" class="hint" role="status"></p>
       </main>`;
   },
 };
@@ -688,6 +700,8 @@ function cardRows(deckId, q) {
 
 const after = {
   home() {
+    document.getElementById('transferFile')?.addEventListener('change', importData);
+    if (updateReady) document.getElementById('newVersion').hidden = false;
     const p = progress(db.cards, Date.now());
     const boundary = new Date();
     boundary.setHours(boundary.getHours() < 4 ? 4 : 28, 0, 0, 0);
@@ -896,7 +910,10 @@ function downloadFile(file, done) {
 function importData(ev) {
   const f = ev.target.files && ev.target.files[0];
   if (!f) return;
-  const mode = document.getElementById('importMode').value;
+  const transfer = ev.target.id === 'transferFile';
+  const mode = transfer ? 'transfer' : document.getElementById('importMode').value;
+  const revision = loadedRev;
+  const sourceView = view;
   f.text().then((text) => {
     let data;
     try { data = JSON.parse(text); } catch { throw new Error('JSON として読めませんでした。'); }
@@ -906,21 +923,36 @@ function importData(ev) {
     const incoming = normalize(data);
     delete incoming.exportedAt;
     if (!incoming.decks.length && (data.decks.length || data.cards.length)) throw new Error('中身の形が合わず、使えるカードがありませんでした。');
-    if (mode === 'replace') {
-      if (!confirm(`今のデータ（${db.cards.length}枚）を、控えのデータ（${incoming.cards.length}枚）に置き換えます。よいですか？`)) return;
-      localStorage.setItem(PREV_KEY, JSON.stringify(db));
-      db = incoming;
-    } else {
-      localStorage.setItem(PREV_KEY, JSON.stringify(db));
-      const decks = new Map(db.decks.map((d) => [d.id, d]));
-      for (const d of incoming.decks) decks.set(d.id, d);
-      const cards = new Map(db.cards.map((c) => [c.id, c]));
-      for (const c of incoming.cards) cards.set(c.id, c);
-      db.decks = [...decks.values()];
-      db.cards = [...cards.values()];
+    if (blocked || !writable || loadedRev !== revision || readRev() !== revision || sourceView !== view) {
+      throw new Error('画面が変わりました。読み込み直してください。');
     }
-    if (!save()) return;
-    alert(`読み込みました。デッキ${db.decks.length}個・カード${db.cards.length}枚になりました。${incoming.dropped ? `（形の合わない${incoming.dropped}件は除きました）` : ''}`);
+    const before = db;
+    let next, summary = '';
+    if (mode === 'replace' || transfer) {
+      if (transfer && (db.cards.length || db.decks.length || loadProblem || db.dropped)) {
+        throw new Error('引き継ぎはデータが空のときだけ使えます。');
+      }
+      if (transfer && (!incoming.cards.length || incoming.dropped || new Set(incoming.cards.map(c => c.id)).size !== incoming.cards.length)) throw new Error('カードが空か、読めない項目があります。元の控えを確認してください。');
+      const ask = transfer ? `控えの${incoming.decks.length}科目・${incoming.cards.length}枚と学習記録を、この画面に引き継ぎますか？`
+        : `今のデータ（${db.cards.length}枚）を、控えのデータ（${incoming.cards.length}枚）に置き換えます。よいですか？`;
+      if (!confirm(ask)) return;
+      next = incoming;
+    } else {
+      const decks = new Map(db.decks.map(d => [d.id, d]));
+      for (const d of incoming.decks) if (!decks.has(d.id)) decks.set(d.id, d);
+      const cards = new Map(db.cards.map(c => [c.id, c]));
+      for (const c of incoming.cards) if (!cards.has(c.id)) cards.set(c.id, c);
+      const added = cards.size - db.cards.length;
+      summary = `追加${added}枚、同じIDの${incoming.cards.length - added}枚は変更していません。`;
+      next = { ...db, decks: [...decks.values()], cards: [...cards.values()] };
+    }
+    // 同じ教材をもう一度選んだだけなら、直前の退避データも保つ。
+    if (mode === 'replace' || transfer || next.decks.length !== db.decks.length || next.cards.length !== db.cards.length) {
+      if (before.cards.length || before.decks.length) localStorage.setItem(PREV_KEY, JSON.stringify(before));
+      db = next;
+      if (!save()) { db = before; return; }
+    }
+    alert(`読み込みました。デッキ${db.decks.length}個・カード${db.cards.length}枚になりました。${summary}${incoming.dropped ? `（形の合わない${incoming.dropped}件は除きました）` : ''}`);
     go({ name: 'home' });
   }).catch((e) => {
     alert(`読み込めませんでした：${e.message}`);
@@ -930,6 +962,9 @@ function importData(ev) {
 const val = (id) => document.getElementById(id).value;
 
 const actions = {
+  chooseBackup: () => document.getElementById('transferFile')?.click(),
+  checkUpdate: () => checkUpdate(true),
+  reloadApp: () => location.reload(),
   home() {
     if (view.name === 'edit') return leaveEdit();
     go(view.from || { name: 'home' });
@@ -1149,13 +1184,40 @@ document.addEventListener('keydown', (e) => {
 // 日付が変わった後や、ほかのアプリから戻った時に数え直す
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  if (['home','stats'].includes(view.name)) render();
+  if (view.name === 'stats' || (view.name === 'home' && db.decks.length)) render();
+  if ('serviceWorker' in navigator) checkUpdate();
   if (view.name === 'study' && study?.card && study.end) { clearTimeout(study.tick); tickClock(); }
   if (view.name === 'study' && !study?.card) pickNext();
 });
 
+// 開いたまま古くなった画面でも、採点や入力を中断せずに更新を案内する。
+let updateReady = false;
+let lastCheck = 0;
+async function checkUpdate(manual = false) {
+  if (!manual && (navigator.onLine === false || Date.now() - lastCheck < 15 * MIN)) return;
+  lastCheck = Date.now();
+  const status = manual && document.getElementById('updateStatus');
+  if (status) status.textContent = '確認中…';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch('./index.html?check-version=' + Date.now(), { cache: 'no-store', signal: controller.signal });
+    const version = res.ok && (await res.text()).match(/app[.]js[?]v=([0-9.]+)/)?.[1];
+    if (!version) throw new Error();
+    updateReady = version !== APP_VERSION;
+    const notice = document.getElementById('newVersion');
+    if (notice) notice.hidden = !updateReady;
+    if (status) status.innerHTML = updateReady
+      ? '新しい版があります。設定は保存してから更新してください。<button class="wide" data-act="reloadApp">新しい版を開く</button>'
+      : '最新版です。';
+    if (updateReady) navigator.serviceWorker?.getRegistration().then(r => r?.update()).catch(() => {});
+  } catch {
+    if (status) status.textContent = '更新を確認できません。通信できる場所で再度お試しください。';
+  } finally { clearTimeout(timer); }
+}
+
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-  navigator.serviceWorker.register('./sw.js').catch((e) => console.warn(e));
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch((e) => console.warn(e));
 }
 navigator.storage?.persist?.().catch(() => {});
 

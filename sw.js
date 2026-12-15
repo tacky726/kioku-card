@@ -1,7 +1,7 @@
 // 電波がない時も開けるように、アプリの部品を端末にしまう
 const PREFIX = 'kioku-card-';
-const CACHE = PREFIX + 'v7';
-const FILES = ['./', './index.html', './style.css', './app.js', './fsrs.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
+const CACHE = PREFIX + 'v8';
+const FILES = ['./', './index.html', './style.css', './app.js?v=1.4.2', './fsrs.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((url) => new Request(url, { cache: 'reload' })))));
@@ -18,6 +18,8 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  const url = new URL(req.url);
+  if (url.searchParams.has('check-version')) return;
   const fromNet = fetch(req, { cache: 'no-cache' }).then((res) => {
     if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
     return res;
