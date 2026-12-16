@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.4.2';
+const APP_VERSION = '1.5.0';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -141,9 +141,94 @@ function load() {
 
 let loadProblem = false;
 
-let db = load();
-const readRev = () => Number(localStorage.getItem(REV_KEY)) || 0;
+// 大量の教材はIndexedDBへ保存する。新しい記録が書き終わってから
+// 版番号と参照先を一度に切り替え、直前の取り込み前の版も保持する。
+const LIBRARY_KEY = KEY + '.library';
+const readRev = () => localStorage.getItem(LIBRARY_KEY) || localStorage.getItem(REV_KEY) || '0';
 let loadedRev = readRev();
+const inStore = () => loadedRev.startsWith('idb:');
+let db = inStore() ? freshDb() : load();
+let busy = false;
+let storageFailed = false;
+
+async function record(mode, operation) {
+  const conn = await new Promise((resolve, reject) => {
+    const req = indexedDB.open('kioku-card-library', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('versions');
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => resolve(req.result);
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = conn.transaction('versions', mode);
+      tx.onabort = () => reject(tx.error || new Error('保存処理が中断されました'));
+      const req = operation(tx.objectStore('versions'));
+      tx.oncomplete = () => resolve(req.result);
+    });
+  } finally { conn.close(); }
+}
+
+async function restoreLibrary() {
+  const rev = readRev();
+  if (rev.startsWith('idb:')) {
+    const data = JSON.parse(await record('readonly', store => store.get(rev.split(':')[1])));
+    if (data?.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks))
+      throw new Error('教材を開けませんでした');
+    const loaded = normalize(data);
+    if (loaded.dropped || rev !== readRev()) throw new Error('保存状態が変わりました');
+    db = loaded;
+  } else db = load();
+  loadedRev = rev;
+}
+
+function storageError() {
+  storageFailed = true;
+  writable = false;
+  $app.innerHTML = '<main class="done"><h2>教材を開けませんでした</h2><p>保存内容を保護するため書き込みを止めました。ほかの画面を閉じ、開き直してください。</p><button data-act="reloadApp">開き直す</button></main>';
+}
+
+async function saveLarge(next = db, importing = false) {
+  if (busy || !writable || blocked || readRev() !== loadedRev) {
+    alert('画面が変わりました。開き直してください。');
+    return false;
+  }
+  const initial = loadedRev;
+  const [, old, previous] = initial.split(':');
+  const id = uid();
+  const backup = importing && old ? old : previous || '';
+  busy = true;
+  try {
+    const raw = JSON.stringify(next);
+    await record('readwrite', store => store.add(raw, id));
+    if (!writable || blocked || readRev() !== initial || loadedRev !== initial)
+      throw new Error('ほかの画面で変更がありました');
+    const rev = ['idb', id, backup].join(':');
+    // 古いタブの版番号も進める。旧版が書き込んでも大容量版の参照先は変えない。
+    if (!old) {
+      const nextRev = String(Number(initial) + 1);
+      localStorage.setItem(REV_KEY, nextRev);
+      loadedRev = nextRev;
+    }
+    localStorage.setItem(LIBRARY_KEY, rev);
+    loadedRev = rev;
+    db = next;
+    try { localStorage.removeItem(DRAFT_KEY); } catch {}
+    for (const key of [old, previous]) {
+      if (key && key !== backup) record('readwrite', store => store.delete(key)).catch(console.warn);
+    }
+    return true;
+  } catch (e) {
+    console.error(e);
+
+    if (!importing) {
+      keepDraft();
+      writable = false;
+      storageError();
+    }
+    alert('保存できませんでした。変更前のデータを残しました。端末の空き容量を確認して開き直してください。');
+    return false;
+  } finally { busy = false; }
+}
 
 // 書き込める画面は1つだけ（Web Locks）。ほかの画面で開いている間は、こちらは止めて上書きを防ぐ
 const LOCK = 'kioku-card-writer';
@@ -156,8 +241,6 @@ function holdLock(steal) {
       if (!lock) { resolve(false); return null; }
       writable = true;
       blocked = false;
-      db = load();
-      loadedRev = readRev();
       resolve(true);
       return new Promise(() => {}); // 画面を閉じるまで持ち続ける
     }).catch(() => {
@@ -182,7 +265,7 @@ function save() {
   }
   try {
     localStorage.setItem(KEY, JSON.stringify(db));
-    loadedRev += 1;
+    loadedRev = String(Number(loadedRev) + 1);
     localStorage.setItem(REV_KEY, String(loadedRev));
     localStorage.removeItem(DRAFT_KEY);
     return true;
@@ -440,6 +523,7 @@ function go(v) {
 
 let refreshHome;
 function render() {
+  if (storageFailed) return storageError();
   clearTimeout(refreshHome);
   clearTimeout(study?.tick);
   clearTimeout(study?.timer);
@@ -663,6 +747,13 @@ const screens = {
         <p class="hint">分単位の復習は、ほかのカードがなくても表示した時間まで待ちます。</p>
         <button class="primary wide" data-act="saveSettings">保存する</button>
 
+        <h2>教材をまとめて追加</h2>
+        <p class="hint">科目別のJSONが入ったフォルダを選びます。中のフォルダも含め、同じIDのカードと学習履歴はそのまま残します。</p>
+        <button class="primary wide" data-act="chooseFolder">フォルダを選ぶ</button>
+        <input id="folderFile" type="file" webkitdirectory multiple hidden style="display:none">
+        <button class="wide" data-act="chooseFiles">一括版JSON・複数ファイルを選ぶ</button>
+        <input id="batchFile" type="file" multiple accept="application/json,.json" hidden style="display:none">
+        <p id="batchStatus" role="status" class="hint">フォルダを選べない場合は、一括版JSONを選んでください。</p>
         <h2>控え</h2>
         <p class="hint">データはこの iPhone の中だけにあります。機種変更や Safari のデータ消去に備えて、ときどき書き出して「ファイル」や iCloud Drive に置いてください。</p>
         <p class="meta">最後に書き出した日：${db.lastBackup ? esc(fmtDate(db.lastBackup)) : 'まだ'}　カード：${db.cards.length}枚</p>
@@ -717,6 +808,9 @@ const after = {
     });
   },
   settings() {
+    document.getElementById('folderFile').addEventListener('change', importData);
+    document.getElementById('batchFile').addEventListener('change', importData);
+    if (!('webkitdirectory' in document.getElementById('folderFile'))) document.querySelector('[data-act="chooseFolder"]')?.remove();
     document.getElementById('importFile').addEventListener('change', importData);
     const p = document.getElementById('persist');
     navigator.storage?.persisted?.().then((ok) => {
@@ -791,7 +885,7 @@ function pickNext() {
   drawCard('from-right');
 }
 
-function rate(g) {
+async function rate(g) {
   const c = study.card;
   if (blocked || view.name !== 'study' || study.peek || !c || !study.shown) return;
   const now = Date.now();
@@ -807,7 +901,7 @@ function rate(g) {
     const t = todayInfo(now);
     t.newByDeck[c.deckId] = (t.newByDeck[c.deckId] || 0) + 1;
   }
-  if (!save()) {
+  if (!(inStore() ? await saveLarge() : save())) {
     db.cards[i] = c;
     db.pace = last.pace;
     db.today = last.today;
@@ -818,7 +912,7 @@ function rate(g) {
   pickNext();
 }
 
-function undo() {
+async function undo() {
   if (blocked || view.name !== 'study' || study.peek || !study?.undo) return;
   const { card, today } = study.undo;
   const i = db.cards.findIndex((x) => x.id === card.id);
@@ -829,7 +923,7 @@ function undo() {
   db.pace = study.undo.pace;
   db.cards[i] = card;
   db.today = today;
-  if (!save()) {
+  if (!(inStore() ? await saveLarge() : save())) {
     db.cards[i] = graded;
     db.today = countsBefore;
     db.pace = paceBefore;
@@ -885,7 +979,12 @@ function exportData() {
   const name = `kioku-card-${stamp}.json`;
   const json = JSON.stringify({ ...db, exportedAt: now }, null, 1);
   const file = new File([json], name, { type: 'application/json' });
-  const done = () => { db.lastBackup = now; save(); render(); };
+  const exported = db;
+  const done = async () => {
+    if (db !== exported || busy || !writable || blocked) return;
+    db.lastBackup = now;
+    if (inStore() ? await saveLarge() : save()) render();
+  };
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     navigator.share({ files: [file], title: name }).then(done).catch((e) => {
       if (e && e.name !== 'AbortError') downloadFile(file, done);
@@ -907,23 +1006,57 @@ function downloadFile(file, done) {
   done();
 }
 
-function importData(ev) {
-  const f = ev.target.files && ev.target.files[0];
-  if (!f) return;
-  const transfer = ev.target.id === 'transferFile';
-  const mode = transfer ? 'transfer' : document.getElementById('importMode').value;
+async function readPack(file, strict) {
+  let data;
+  try { data = JSON.parse(await file.text()); }
+  catch { throw new Error(file.name + ' をJSONとして読み取れません。'); }
+  if (data?.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks))
+    throw new Error(strict ? file.name + ' はきおくカードの教材ではありません。' : 'きおくカードの控えではないようです。');
+  const pack = normalize(data);
+  if ((!pack.decks.length && (data.decks.length || data.cards.length)) ||
+      (strict && (pack.dropped || !pack.decks.length || !pack.cards.length)))
+    throw new Error(file.name + ' に空または読み取れない教材があります。');
+  return pack;
+}
+
+async function readBatch(files, status) {
+  const decks = new Map(), cards = new Map();
+  for (const [i, file] of files.entries()) {
+    status.textContent = (i + 1) + ' / ' + files.length + ' 件を確認中…';
+    const pack = await readPack(file, true);
+    for (const deck of pack.decks) {
+      if (decks.has(deck.id) && decks.get(deck.id).name !== deck.name)
+        throw new Error(file.name + ' に同じIDで名前の異なるデッキがあります。');
+      decks.set(deck.id, deck);
+    }
+    for (const card of pack.cards) {
+      const old = cards.get(card.id);
+      if (old && (old.deckId !== card.deckId || old.front !== card.front || old.back !== card.back))
+        throw new Error(file.name + ' に同じIDで内容の異なるカードがあります。');
+      if (!old) cards.set(card.id, card);
+    }
+  }
+  return { decks: [...decks.values()], cards: [...cards.values()] };
+}
+
+async function importData(ev) {
+  const input = ev.target;
+  if (busy || storageFailed || !input.files?.length) return;
+  const batch = input.id === 'folderFile' || input.id === 'batchFile';
+  const transfer = input.id === 'transferFile';
+  const mode = batch ? 'merge' : transfer ? 'transfer' : document.getElementById('importMode').value;
   const revision = loadedRev;
   const sourceView = view;
-  f.text().then((text) => {
-    let data;
-    try { data = JSON.parse(text); } catch { throw new Error('JSON として読めませんでした。'); }
-    if (!data || data.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks)) {
-      throw new Error('きおくカードの控えではないようです。');
-    }
-    const incoming = normalize(data);
-    delete incoming.exportedAt;
-    if (!incoming.decks.length && (data.decks.length || data.cards.length)) throw new Error('中身の形が合わず、使えるカードがありませんでした。');
-    if (blocked || !writable || loadedRev !== revision || readRev() !== revision || sourceView !== view) {
+  const status = batch && document.getElementById('batchStatus');
+  try {
+    const files = batch ? Array.from(input.files).filter(f =>
+      /[.]json$/i.test(f.name) && !(f.webkitRelativePath || f.name).split('/').some(name => name.startsWith('.') || name === '__MACOSX')
+    ).sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name, 'ja', { numeric: true })) : [input.files[0]];
+    if (!files.length) throw new Error('フォルダ内にJSONファイルが見つかりません。');
+    if (batch && (files.length > 1000 || files.reduce((n, f) => n + f.size, 0) > 64 * 1024 * 1024))
+      throw new Error('一度に選べるのは1,000ファイル、合計64MBまでです。');
+    const incoming = batch ? await readBatch(files, status) : await readPack(files[0], false);
+    if (busy || blocked || !writable || loadedRev !== revision || readRev() !== revision || sourceView !== view) {
       throw new Error('画面が変わりました。読み込み直してください。');
     }
     const before = db;
@@ -943,25 +1076,40 @@ function importData(ev) {
       const cards = new Map(db.cards.map(c => [c.id, c]));
       for (const c of incoming.cards) if (!cards.has(c.id)) cards.set(c.id, c);
       const added = cards.size - db.cards.length;
+      if (batch && (added || decks.size > db.decks.length)) {
+        const message = files.length + 'ファイル・' + incoming.decks.length + '科目を確認しました。新たに' +
+          added.toLocaleString('ja-JP') + '枚を追加しますか？ 同じIDのカードと履歴は変更しません。';
+        if (!confirm(message)) return;
+        status.textContent = '教材を保存しています…';
+      }
       summary = `追加${added}枚、同じIDの${incoming.cards.length - added}枚は変更していません。`;
       next = { ...db, decks: [...decks.values()], cards: [...cards.values()] };
     }
     // 同じ教材をもう一度選んだだけなら、直前の退避データも保つ。
     if (mode === 'replace' || transfer || next.decks.length !== db.decks.length || next.cards.length !== db.cards.length) {
-      if (before.cards.length || before.decks.length) localStorage.setItem(PREV_KEY, JSON.stringify(before));
-      db = next;
-      if (!save()) { db = before; return; }
+      if (inStore() || next.cards.length > 5000 || JSON.stringify(next).length + JSON.stringify(before).length > 1800000) {
+        if (!await saveLarge(next, true)) return;
+      } else {
+        if (before.cards.length || before.decks.length) localStorage.setItem(PREV_KEY, JSON.stringify(before));
+        db = next;
+        if (!save()) { db = before; return; }
+      }
     }
     alert(`読み込みました。デッキ${db.decks.length}個・カード${db.cards.length}枚になりました。${summary}${incoming.dropped ? `（形の合わない${incoming.dropped}件は除きました）` : ''}`);
     go({ name: 'home' });
-  }).catch((e) => {
+  } catch (e) {
     alert(`読み込めませんでした：${e.message}`);
-  }).finally(() => { ev.target.value = ''; });
+  } finally {
+    input.value = '';
+    if (status) status.textContent = 'フォルダを選べない場合は、一括版JSONを選んでください。';
+  }
 }
 
 const val = (id) => document.getElementById(id).value;
 
 const actions = {
+  chooseFolder: () => document.getElementById('folderFile').click(),
+  chooseFiles: () => document.getElementById('batchFile').click(),
   chooseBackup: () => document.getElementById('transferFile')?.click(),
   checkUpdate: () => checkUpdate(true),
   reloadApp: () => location.reload(),
@@ -986,28 +1134,28 @@ const actions = {
   add: (d) => go({ name: 'add', deckId: d.id, from: view }),
   list: (d) => go({ name: 'list', deckId: d.id, q: '' }),
   edit: (d) => go({ name: 'edit', cardId: d.id, from: view }),
-  newDeck() {
+  async newDeck() {
     const name = (prompt('新しいデッキの名前') || '').trim();
     if (!name) return;
     db.decks.push({ id: uid(), name, created: Date.now() });
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     render();
   },
-  renameDeck(d) {
+  async renameDeck(d) {
     const deck = deckById(d.id);
     const name = (prompt('デッキの名前', deck.name) || '').trim();
     if (!name) return;
     deck.name = name;
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     render();
   },
-  deleteDeck(d) {
+  async deleteDeck(d) {
     const deck = deckById(d.id);
     const n = cardsOf(d.id).length;
     if (!confirm(`「${deck.name}」と、その中のカード${n}枚を消します。元に戻せません。よいですか？`)) return;
     db.decks = db.decks.filter((x) => x.id !== d.id);
     db.cards = db.cards.filter((c) => c.deckId !== d.id);
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     render();
   },
   show: () => flipCard(true),
@@ -1020,53 +1168,53 @@ const actions = {
   editCurrent() {
     if (study?.card && !study.peek) go({ name: 'edit', cardId: study.card.id, from: { name: 'study' } });
   },
-  addCard() {
+  async addCard() {
     const front = val('front').trim();
     const back = val('back').trim();
     const deckId = val('deck');
     if (!front) { document.getElementById('status').textContent = '表（問題）を入れてください。'; return; }
     db.cards.push(makeCard(deckId, front, back));
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     view = { name: 'add', deckId, from: view.from, status: `追加しました（このデッキは${cardsOf(deckId).length}枚）` };
     render();
     document.getElementById('front').focus();
   },
-  addBulk() {
+  async addBulk() {
     const deckId = val('deck');
     const { cards, skipped } = parseBulk(val('bulk'), val('sep'));
     if (!cards.length) { alert('追加できる行がありませんでした。区切り文字を確かめてください。'); return; }
     const base = Date.now();
     cards.forEach(([f, b], i) => { const c = makeCard(deckId, f, b); c.created = base + i; db.cards.push(c); });
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     view = { name: 'add', deckId, from: view.from, status: `${cards.length}枚追加しました${skipped ? `（読めなかった行${skipped}行）` : ''}` };
     render();
   },
-  saveCard() {
+  async saveCard() {
     const c = db.cards.find((x) => x.id === view.cardId);
     const front = val('front').trim();
     if (!front) { alert('表（問題）を入れてください。'); return; }
     c.front = front;
     c.back = val('back').trim();
     c.deckId = val('deck');
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     leaveEdit(true);
   },
-  resetCard() {
+  async resetCard() {
     const c = db.cards.find((x) => x.id === view.cardId);
     if (!confirm('覚えた記録を消して、新しいカードに戻します。よいですか？')) return;
     const i = db.cards.indexOf(c);
     db.cards[i] = makeCard(c.deckId, c.front, c.back);
     db.cards[i].id = c.id;
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     leaveEdit(true);
   },
-  deleteCard() {
+  async deleteCard() {
     if (!confirm('このカードを消します。元に戻せません。よいですか？')) return;
     db.cards = db.cards.filter((x) => x.id !== view.cardId);
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     leaveEdit(true);
   },
-  saveSettings() {
+  async saveSettings() {
     const goal = Number(val('goal'));
     if (!Number.isInteger(goal) || goal < 1 || goal > 9999) { alert('目安は1〜9999枚で入力してください。'); return; }
     db.settings.goal = goal;
@@ -1074,12 +1222,15 @@ const actions = {
     db.settings.newPerDay = Number.isFinite(n) ? Math.min(999, Math.max(0, n)) : 20;
     db.settings.mix = val('order') === 'mix';
     db.settings.retention = Number(val('retention')) || DEFAULT_RETENTION;
-    if (!save()) return;
+    if (!(inStore() ? await saveLarge() : save())) return;
     go({ name: 'home' });
   },
   exportData,
   async takeOver() {
-    if (await holdLock(true)) { view = { name: 'home' }; render(); }
+    if (await holdLock(true)) {
+      try { await restoreLibrary(); view = { name: 'home' }; render(); }
+      catch { storageError(); }
+    }
   },
 };
 
@@ -1096,6 +1247,7 @@ function leaveEdit(changed = false) {
 }
 
 $app.addEventListener('click', (e) => {
+  if (busy) return;
   const el = e.target.closest('[data-act]');
   if (!el || el.disabled || !el.dataset.act) return;
   const fn = actions[el.dataset.act];
@@ -1123,6 +1275,7 @@ function endDrag(commit) {
 }
 
 $app.addEventListener('pointerdown', (e) => {
+  if (busy || storageFailed) return;
   if (drag) endDrag(false);
   const box = e.target.closest('.card-box');
   if (view.name !== 'study' || !box || !e.isPrimary || e.button !== 0 || e.pointerType === 'mouse' || !study.undo) return;
@@ -1152,6 +1305,7 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 }
 
 document.addEventListener('keydown', (e) => {
+  if (busy || storageFailed) return;
   if (blocked || e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
   if (view.name === 'drill' && view.cards[view.index] && e.target.tagName !== 'BUTTON' && [' ', 'Enter'].includes(e.key)) {
     e.preventDefault();
@@ -1225,9 +1379,12 @@ navigator.storage?.persist?.().catch(() => {});
 const lockAnswer = navigator.locks
   ? Promise.race([holdLock(false), new Promise((r) => setTimeout(() => r('timeout'), 1500))])
   : Promise.resolve(true);
-lockAnswer.then((ok) => {
+lockAnswer.then(async (ok) => {
   if (ok === 'timeout') writable = true;
   else if (!ok) blocked = true;
+  if (!blocked) {
+    try { await restoreLibrary(); } catch { storageError(); return; }
+  }
   render();
 });
 

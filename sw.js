@@ -1,7 +1,7 @@
 // 電波がない時も開けるように、アプリの部品を端末にしまう
 const PREFIX = 'kioku-card-';
-const CACHE = PREFIX + 'v8';
-const FILES = ['./', './index.html', './style.css', './app.js?v=1.4.2', './fsrs.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
+const CACHE = PREFIX + 'v9';
+const FILES = ['./', './index.html', './style.css', './app.js?v=1.5.0', './fsrs.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((url) => new Request(url, { cache: 'reload' })))));
