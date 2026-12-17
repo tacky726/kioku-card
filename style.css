@@ -329,3 +329,7 @@ summary { cursor: pointer; color: var(--accent); min-height: 44px; display: flex
 .pickRow small { color: var(--sub); }
 .pickRow:has(:checked) { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 #moreMatches[hidden] { display: none; }
+
+.deckPick { flex-wrap: wrap; }
+.deckPick strong { flex: 0 0 100%; text-align: center; font-size: 15px; }
+.remove [data-act="openDeckRemoval"] { margin: 0 0 16px; }
