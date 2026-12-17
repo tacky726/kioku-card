@@ -160,15 +160,6 @@ function normalize(d, local = false) {
   };
   // 削除の控えと追加の範囲は端末内だけで使う。外からのファイルには含めない。
   if (local && Array.isArray(d.lastAdded)) out.lastAdded = d.lastAdded.filter(okId);
-  if (local && d.trashProblem) out.trashProblem = true;
-  if (local && d.trash) {
-    const removed = cleanItems(d.trash);
-    const positions = d.trash.positions;
-    if (!removed.dropped && removed.cards.length && Array.isArray(positions)
-        && positions.length === removed.cards.length && positions.every(Number.isSafeInteger)) {
-      out.trash = { decks: removed.decks, cards: removed.cards, positions };
-    } else out.trashProblem = true;
-  }
   // 旧版の標準値だけを移す。更新後に自分で90%を選び直した場合はそのまま。
   if ((d.version == null || d.version === 1) && out.settings.retention === 0.9) {
     out.settings.retention = DEFAULT_RETENTION;
@@ -228,6 +219,21 @@ async function record(mode, operation) {
   } finally { conn.close(); }
 }
 
+// 1.6のタブが設定を保存しても維持される退避先に、取り消し用の記録を分けて置く。
+function readRemoved(raw, decks) {
+  const source = JSON.parse(raw);
+  const removed = cleanItems(source);
+  const positions = source.positions;
+  if (removed.dropped || !removed.cards.length || !Array.isArray(positions)
+      || positions.length !== removed.cards.length || !positions.every(Number.isSafeInteger))
+    throw new Error('削除の控えが読めません');
+  const active = new Set(decks.map(d => d.id));
+  const cards = removed.cards.filter(c => active.has(c.deckId));
+  if (!cards.length) return null;
+  return { decks: removed.decks.filter(d => active.has(d.id)), cards,
+    positions: positions.filter((_, i) => active.has(removed.cards[i].deckId)) };
+}
+
 async function restoreLibrary() {
   const rev = readRev();
   if (rev.startsWith('idb:')) {
@@ -235,6 +241,12 @@ async function restoreLibrary() {
     if (data?.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks))
       throw new Error('教材を開けませんでした');
     const loaded = normalize(data, true);
+    const backup = rev.split(':')[2];
+    if (backup?.startsWith('removed-')) {
+      try {
+        loaded.trash = readRemoved(await record('readonly', store => store.get(backup)), loaded.decks);
+      } catch { loaded.trashProblem = true; }
+    }
     if (!data.noteFormat) {
       const key = localStorage.getItem(NOTES_KEY);
       if (key?.startsWith('notes:')) recoverNotes(loaded, await record('readonly', store => store.get(key)));
@@ -259,13 +271,17 @@ async function saveLarge(next = db, importing = false) {
   const initial = loadedRev;
   const [, old, previous] = initial.split(':');
   const id = uid();
-  const backup = importing && old ? old : previous || '';
+  const reuse = previous?.startsWith('removed-') && next.trash === db.trash && !importing;
+  const backup = next.trash ? (reuse ? previous : 'removed-' + id)
+    : importing && old ? old : previous?.startsWith('removed-') ? '' : previous || '';
   busy = true;
   try {
-    const raw = storageJSON(next);
+    const { trash, trashProblem, ...active } = next;
+    const raw = storageJSON(active);
     const snapshot = noteSnapshot(next);
     const noteKey = snapshot ? 'notes:' + id : '';
     await record('readwrite', store => {
+      if (trash && !reuse) store.add(JSON.stringify(trash), backup);
       if (snapshot) store.add(snapshot, noteKey);
       return store.add(raw, id);
     });
@@ -968,8 +984,6 @@ async function restoreRemoved() {
   }
   const warning = conflicts.length ? `同じIDで再登録済みの${conflicts.length}枚は変更せず、削除の控えに残します。\n` : '';
   if (!confirm(`${warning}一括削除した${count}枚を学習記録と一緒に戻しますか？`)) return;
-  const missing = new Set(trash.cards.filter(c => !ids.has(c.id)).map(c => c.deckId));
-  const decks = db.decks.concat(trash.decks.filter(d => missing.has(d.id) && !deckById(d.id)));
   const cards = [];
   let index = 0;
   trash.cards.forEach((c, i) => {
@@ -977,7 +991,7 @@ async function restoreRemoved() {
     while (cards.length < trash.positions[i] && index < db.cards.length) cards.push(db.cards[index++]);
     cards.push(c);
   });
-  const next = { ...db, cards: cards.concat(db.cards.slice(index)), decks };
+  const next = { ...db, cards: cards.concat(db.cards.slice(index)) };
   if (conflicts.length) {
     const positions = trash.positions.filter((_, i) => ids.has(trash.cards[i].id));
     next.trash = { ...trash, cards: conflicts, positions };
@@ -1412,9 +1426,18 @@ const actions = {
   async deleteDeck(d) {
     const deck = deckById(d.id);
     const n = cardsOf(d.id).length;
-    if (!confirm(`「${deck.name}」と、その中のカード${n}枚を消します。元に戻せません。よいですか？`)) return;
-    db.decks = db.decks.filter((x) => x.id !== d.id);
-    db.cards = db.cards.filter((c) => c.deckId !== d.id);
+    const affected = db.trash?.cards.some(c => c.deckId === d.id);
+    const warning = affected ? 'このデッキの一括削除の控えも消えます。' : '';
+    if (!confirm(`「${deck.name}」と、その中のカード${n}枚を消します。${warning}元に戻せません。よいですか？`)) return;
+    const decks = db.decks.filter(x => x.id !== d.id);
+    const cards = db.cards.filter(c => c.deckId !== d.id);
+    if (affected) {
+      const trash = readRemoved(JSON.stringify(db.trash), decks);
+      if (await saveLarge({ ...db, decks, cards, trash }, true)) render();
+      return;
+    }
+    db.decks = decks;
+    db.cards = cards;
     if (!(inStore() ? await saveLarge() : save())) return;
     render();
   },
