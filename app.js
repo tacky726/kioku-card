@@ -5,7 +5,7 @@ const PREV_KEY = 'kiokucard.v1.before-import';
 const BROKEN_KEY = 'kiokucard.v1.broken';
 const REV_KEY = 'kiokucard.v1.rev';
 const DRAFT_KEY = 'kiokucard.v1.draft';
-const DRAFT_FIELDS = ['front', 'back', 'bulk'];
+const DRAFT_FIELDS = ['front', 'back', 'knowledge', 'bulk'];
 
 // 追加・編集の入力中に画面が止まっても、開き直した時に戻せるよう下書きを端末に残す
 function keepDraft() {
@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -58,10 +58,55 @@ const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : undefined)
 const count = (x) => (Number.isInteger(x) && x >= 0 ? x : 0);
 
 // 読み込んだ物は、知っている項目だけを型を確かめて写す（細工された値を画面に出さない）
+// 旧版も保存し直せるよう、端末内では補足を裏面の末尾に格納する。
+// 不可視の区切りを併用して、手入力の「【周辺知識】」とは区別する。
+const NOTE_DIVIDER = '\n\n【周辺知識】\u2063\n';
+function storageJSON(data) {
+  return JSON.stringify({ ...data, noteFormat: 1, cards: data.cards.map(card => {
+    if (!card.knowledge) return card;
+    const { knowledge, ...stored } = card;
+    stored.back += NOTE_DIVIDER + knowledge;
+    return stored;
+  }) });
+}
+
+// 旧版の編集で裏面が丸ごと差し替えられた時のため、端末には補足を独立して保持。
+// 新版のデータやファイル取込には適用しない。新版で明示的に消した補足も戻さない。
+const NOTES_KEY = KEY + '.notes';
+function noteSnapshot(data) {
+  const notes = [];
+  for (const c of data.cards) {
+    if (c.knowledge) notes.push([c.id, c.created, c.knowledge]);
+  }
+  return notes.length ? JSON.stringify(notes) : '';
+}
+function recoverNotes(data, snapshot) {
+  if (!snapshot) return;
+  const notes = new Map(JSON.parse(snapshot).map(row => [row[0], row]));
+  for (const c of data.cards) {
+    const row = notes.get(c.id);
+    if (!c.knowledge && row && row[1] === c.created &&
+        typeof row[2] === 'string') c.knowledge = row[2];
+  }
+}
+function writeSnapshot(value) {
+  if (value) localStorage.setItem(NOTES_KEY, value);
+  else localStorage.removeItem(NOTES_KEY);
+}
+
 function cleanCard(c) {
   const out = { id: c.id, deckId: c.deckId, front: c.front, back: c.back, state: c.state, due: c.due,
     created: num(c.created) ?? 0, reps: count(c.reps), lapses: count(c.lapses), step: count(c.step) };
   for (const k of ['s', 'd', 'last', 'ivl']) if (num(c[k]) !== undefined) out[k] = c[k];
+  if (typeof c.knowledge === 'string' && c.knowledge.trim()) out.knowledge = c.knowledge.trim();
+  const split = c.back.indexOf(NOTE_DIVIDER);
+  if (!out.knowledge && split >= 0) {
+    const note = c.back.slice(split + NOTE_DIVIDER.length).trim();
+    if (note) {
+      out.knowledge = note;
+      out.back = c.back.slice(0, split);
+    }
+  }
   if (out.state !== 'new' && (out.s === undefined || out.d === undefined)) { out.state = 'new'; out.due = 0; }
   if (count(c.attempts)) {
     out.attempts = count(c.attempts);
@@ -129,6 +174,10 @@ function load() {
     const d = JSON.parse(raw);
     if (!d || typeof d !== 'object') throw new Error('形が違う');
     const out = normalize(d);
+    if (!d.noteFormat) {
+      const snapshot = localStorage.getItem(NOTES_KEY);
+      if (snapshot?.startsWith('[')) recoverNotes(out, snapshot);
+    }
     if (out.dropped) localStorage.setItem(BROKEN_KEY, raw);
     return out;
   } catch (e) {
@@ -175,6 +224,10 @@ async function restoreLibrary() {
     if (data?.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks))
       throw new Error('教材を開けませんでした');
     const loaded = normalize(data);
+    if (!data.noteFormat) {
+      const key = localStorage.getItem(NOTES_KEY);
+      if (key?.startsWith('notes:')) recoverNotes(loaded, await record('readonly', store => store.get(key)));
+    }
     if (loaded.dropped || rev !== readRev()) throw new Error('保存状態が変わりました');
     db = loaded;
   } else db = load();
@@ -198,8 +251,13 @@ async function saveLarge(next = db, importing = false) {
   const backup = importing && old ? old : previous || '';
   busy = true;
   try {
-    const raw = JSON.stringify(next);
-    await record('readwrite', store => store.add(raw, id));
+    const raw = storageJSON(next);
+    const snapshot = noteSnapshot(next);
+    const noteKey = snapshot ? 'notes:' + id : '';
+    await record('readwrite', store => {
+      if (snapshot) store.add(snapshot, noteKey);
+      return store.add(raw, id);
+    });
     if (!writable || blocked || readRev() !== initial || loadedRev !== initial)
       throw new Error('ほかの画面で変更がありました');
     const rev = ['idb', id, backup].join(':');
@@ -209,11 +267,14 @@ async function saveLarge(next = db, importing = false) {
       localStorage.setItem(REV_KEY, nextRev);
       loadedRev = nextRev;
     }
-    localStorage.setItem(LIBRARY_KEY, rev);
+    const priorNotes = localStorage.getItem(NOTES_KEY);
+    writeSnapshot(noteKey);
+    try { localStorage.setItem(LIBRARY_KEY, rev); }
+    catch (e) { writeSnapshot(priorNotes); throw e; }
     loadedRev = rev;
     db = next;
     try { localStorage.removeItem(DRAFT_KEY); } catch {}
-    for (const key of [old, previous]) {
+    for (const key of [old, previous, priorNotes?.startsWith('notes:') && priorNotes]) {
       if (key && key !== backup) record('readwrite', store => store.delete(key)).catch(console.warn);
     }
     return true;
@@ -264,7 +325,10 @@ function save() {
     return false;
   }
   try {
-    localStorage.setItem(KEY, JSON.stringify(db));
+    const priorNotes = localStorage.getItem(NOTES_KEY);
+    writeSnapshot(noteSnapshot(db));
+    try { localStorage.setItem(KEY, storageJSON(db)); }
+    catch (e) { writeSnapshot(priorNotes); throw e; }
     loadedRev = String(Number(loadedRev) + 1);
     localStorage.setItem(REV_KEY, String(loadedRev));
     localStorage.removeItem(DRAFT_KEY);
@@ -477,8 +541,14 @@ function tickClock() {
   study.tick = setTimeout(tickClock, Math.min(1000, study.end - Date.now()));
 }
 
-function makeCard(deckId, front, back) {
-  return { id: uid(), deckId, front, back, created: Date.now(), state: 'new', due: 0, reps: 0, lapses: 0 };
+function answerFace(card) {
+  const note = card.knowledge
+    ? `<span class="knowledge"><strong>周辺知識</strong>${esc(card.knowledge)}</span>` : '';
+  return `<span class="divider"></span><span class="face back">${esc(card.back)}</span>${note}`;
+}
+
+function makeCard(deckId, front, back, knowledge = '') {
+  return { id: uid(), deckId, front, back, ...(knowledge && { knowledge }), created: Date.now(), state: 'new', due: 0, reps: 0, lapses: 0 };
 }
 
 // ---------- 小道具 ----------
@@ -573,7 +643,7 @@ const screens = {
     return `${top}<main class="study">
       <p class="review-label">${esc(deckById(card.deckId)?.name)}　${view.index+1} / ${view.cards.length}</p>
       <button class="card-box" data-act="flipDrill"><span class="face front">${esc(card.front)}</span>
-        ${view.shown ? `<span class="divider"></span><span class="face back">${esc(card.back)}</span>` : ''}</button>
+        ${view.shown ? answerFace(card) : ''}</button>
       <p class="hint">採点なし ・ 復習予定は変わりません</p>
       </main><footer class="answer-bar"><div class="study-nav">
         <button class="${view.shown?'':'primary'}" data-act="flipDrill">${flip}</button>
@@ -653,7 +723,7 @@ const screens = {
     }
     const c = peek ? study.undo.card : study.card;
     const shown = peek ? peek.shown : study.shown;
-    const face = `<span class="face front">${esc(c.front)}</span>${shown ? `<span class="divider"></span><span class="face back">${esc(c.back)}</span>` : ''}`;
+    const face = `<span class="face front">${esc(c.front)}</span>${shown ? answerFace(c) : ''}`;
     const flip = shown ? '表に戻る' : '答えを見る';
     const flipAction = shown ? 'hide' : 'show';
     const nav = peek ? `<button class="primary" data-act="current">${study.card ? '今のカードへ' : '学習に戻る'} ›</button>` : previous;
@@ -686,6 +756,7 @@ const screens = {
         <label>デッキ<select id="deck">${deckOptions(deckId)}</select></label>
         <label>表（問題）<textarea id="front" rows="3" placeholder="例：apple"></textarea></label>
         <label>裏（答え）<textarea id="back" rows="3" placeholder="例：りんご"></textarea></label>
+        <label>周辺知識（任意）<textarea id="knowledge" rows="3" placeholder="関連する所見や、似たものとの見分け方"></textarea></label>
         <button class="primary wide" data-act="addCard">追加する</button>
         <p class="status" id="status">${esc(view.status || '')}</p>
         <details>
@@ -720,6 +791,7 @@ const screens = {
         <label>デッキ<select id="deck">${deckOptions(c.deckId)}</select></label>
         <label>表（問題）<textarea id="front" rows="4">${esc(c.front)}</textarea></label>
         <label>裏（答え）<textarea id="back" rows="4">${esc(c.back)}</textarea></label>
+        <label>周辺知識（任意）<textarea id="knowledge" rows="3" placeholder="関連する所見や、似たものとの見分け方">${esc(c.knowledge || '')}</textarea></label>
         <button class="primary wide" data-act="saveCard">保存する</button>
         <p class="meta">状態：${esc(dueLabel(c))}　答えた回数：${c.reps || 0}　忘れた回数：${c.lapses || 0}</p>
         <div class="row">
@@ -747,14 +819,19 @@ const screens = {
         <p class="hint">分単位の復習は、ほかのカードがなくても表示した時間まで待ちます。</p>
         <button class="primary wide" data-act="saveSettings">保存する</button>
 
+        <h2>周辺知識</h2>
+        <p class="hint">周辺知識入りのJSONを選ぶと、登録済みで問題と答えが一致するカードの空欄だけを補います。カードの追加や履歴の変更はありません。</p>
+        <button class="wide" data-act="chooseKnowledge">周辺知識だけ追加</button>
+        <input id="knowledgeFile" type="file" accept="application/json,.json" hidden style="display:none">
         <h2>教材をまとめて追加</h2>
-        <p class="hint">科目別のJSONが入ったフォルダを選びます。中のフォルダも含め、同じIDのカードと学習履歴はそのまま残します。</p>
+        <p class="hint">科目別のJSONが入ったフォルダを選びます。新しいカードを追加し、同じカードの空欄には周辺知識を補います。学習履歴は残ります。</p>
         <button class="primary wide" data-act="chooseFolder">フォルダを選ぶ</button>
         <input id="folderFile" type="file" webkitdirectory multiple hidden style="display:none">
         <button class="wide" data-act="chooseFiles">一括版JSON・複数ファイルを選ぶ</button>
         <input id="batchFile" type="file" multiple accept="application/json,.json" hidden style="display:none">
         <p id="batchStatus" role="status" class="hint">フォルダを選べない場合は、一括版JSONを選んでください。</p>
         <h2>控え</h2>
+        ${db.cards.some(c => c.knowledge) ? '<p class="hint">周辺知識入りの控えは、移行先も1.6.0以降に更新してから読み込んでください。</p>' : ''}
         <p class="hint">データはこの iPhone の中だけにあります。機種変更や Safari のデータ消去に備えて、ときどき書き出して「ファイル」や iCloud Drive に置いてください。</p>
         <p class="meta">最後に書き出した日：${db.lastBackup ? esc(fmtDate(db.lastBackup)) : 'まだ'}　カード：${db.cards.length}枚</p>
         <button class="wide" data-act="exportData">控えを書き出す</button>
@@ -778,7 +855,7 @@ const screens = {
 function cardRows(deckId, q) {
   const needle = q.trim().toLowerCase();
   const list = cardsOf(deckId)
-    .filter((c) => !needle || `${c.front}\n${c.back}`.toLowerCase().includes(needle))
+    .filter((c) => !needle || `${c.front}\n${c.back}\n${c.knowledge || ''}`.toLowerCase().includes(needle))
     .sort((a, b) => b.created - a.created);
   if (!list.length) return `<li class="empty">${needle ? '見つかりません' : 'カードがありません'}</li>`;
   const now = Date.now();
@@ -809,6 +886,7 @@ const after = {
   },
   settings() {
     document.getElementById('folderFile').addEventListener('change', importData);
+    document.getElementById('knowledgeFile').addEventListener('change', importData);
     document.getElementById('batchFile').addEventListener('change', importData);
     if (!('webkitdirectory' in document.getElementById('folderFile'))) document.querySelector('[data-act="chooseFolder"]')?.remove();
     document.getElementById('importFile').addEventListener('change', importData);
@@ -976,8 +1054,10 @@ function exportData() {
   const now = Date.now();
   const d = new Date(now);
   const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-  const name = `kioku-card-${stamp}.json`;
-  const json = JSON.stringify({ ...db, exportedAt: now }, null, 1);
+  // 旧版が補足だけ捨てて引き継ぎ完了と表示するのを防ぐ。通常の控えは従来形式。
+  const withNotes = db.cards.some(c => c.knowledge);
+  const name = `kioku-card-${stamp}${withNotes ? '-v1.6以降' : ''}.json`;
+  const json = JSON.stringify({ ...db, app: withNotes ? 'kioku-card-notes' : 'kioku-card', exportedAt: now });
   const file = new File([json], name, { type: 'application/json' });
   const exported = db;
   const done = async () => {
@@ -1010,7 +1090,7 @@ async function readPack(file, strict) {
   let data;
   try { data = JSON.parse(await file.text()); }
   catch { throw new Error(file.name + ' をJSONとして読み取れません。'); }
-  if (data?.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks))
+  if (!['kioku-card', 'kioku-card-notes'].includes(data?.app) || !Array.isArray(data.cards) || !Array.isArray(data.decks))
     throw new Error(strict ? file.name + ' はきおくカードの教材ではありません。' : 'きおくカードの控えではないようです。');
   const pack = normalize(data);
   if ((!pack.decks.length && (data.decks.length || data.cards.length)) ||
@@ -1033,7 +1113,10 @@ async function readBatch(files, status) {
       const old = cards.get(card.id);
       if (old && (old.deckId !== card.deckId || old.front !== card.front || old.back !== card.back))
         throw new Error(file.name + ' に同じIDで内容の異なるカードがあります。');
+      if (old?.knowledge && card.knowledge && old.knowledge !== card.knowledge)
+        throw new Error(file.name + ' に同じIDで周辺知識の異なるカードがあります。');
       if (!old) cards.set(card.id, card);
+      else if (card.knowledge) old.knowledge = card.knowledge;
     }
   }
   return { decks: [...decks.values()], cards: [...cards.values()] };
@@ -1042,7 +1125,8 @@ async function readBatch(files, status) {
 async function importData(ev) {
   const input = ev.target;
   if (busy || storageFailed || !input.files?.length) return;
-  const batch = input.id === 'folderFile' || input.id === 'batchFile';
+  const notesOnly = input.id === 'knowledgeFile';
+  const batch = notesOnly || input.id === 'folderFile' || input.id === 'batchFile';
   const transfer = input.id === 'transferFile';
   const mode = batch ? 'merge' : transfer ? 'transfer' : document.getElementById('importMode').value;
   const revision = loadedRev;
@@ -1060,7 +1144,7 @@ async function importData(ev) {
       throw new Error('画面が変わりました。読み込み直してください。');
     }
     const before = db;
-    let next, summary = '';
+    let next, summary = '', filled = 0;
     if (mode === 'replace' || transfer) {
       if (transfer && (db.cards.length || db.decks.length || loadProblem || db.dropped)) {
         throw new Error('引き継ぎはデータが空のときだけ使えます。');
@@ -1072,25 +1156,41 @@ async function importData(ev) {
       next = incoming;
     } else {
       const decks = new Map(db.decks.map(d => [d.id, d]));
-      for (const d of incoming.decks) if (!decks.has(d.id)) decks.set(d.id, d);
+      for (const d of incoming.decks) if (!notesOnly && !decks.has(d.id)) decks.set(d.id, d);
       const cards = new Map(db.cards.map(c => [c.id, c]));
-      for (const c of incoming.cards) if (!cards.has(c.id)) cards.set(c.id, c);
+      for (const c of incoming.cards) {
+        const old = cards.get(c.id);
+        if (!old) {
+          if (!notesOnly) cards.set(c.id, c);
+        } else if (batch && c.knowledge && !old.knowledge && old.deckId === c.deckId &&
+                   old.front === c.front && old.back === c.back) {
+          cards.set(c.id, { ...old, knowledge: c.knowledge });
+          filled++;
+        }
+      }
+      if (notesOnly && !filled) {
+        alert('追加できる周辺知識は0枚です。教材の内容と、すでに記入済みかを確認してください。');
+        return;
+      }
       const added = cards.size - db.cards.length;
-      if (batch && (added || decks.size > db.decks.length)) {
-        const message = files.length + 'ファイル・' + incoming.decks.length + '科目を確認しました。新たに' +
-          added.toLocaleString('ja-JP') + '枚を追加しますか？ 同じIDのカードと履歴は変更しません。';
+      if (batch && (added || filled || decks.size > db.decks.length)) {
+        const message = (notesOnly ? '' : `${files.length}ファイル・${incoming.decks.length}科目を確認しました。新規カード${added.toLocaleString('ja-JP')}枚。
+`) +
+          (filled ? `登録済みの${filled.toLocaleString('ja-JP')}枚に周辺知識を追記します。
+` : '') +
+          '追加しますか？ 登録済みの問題・答えと学習履歴は変更しません。';
         if (!confirm(message)) return;
         status.textContent = '教材を保存しています…';
       }
-      summary = `追加${added}枚、同じIDの${incoming.cards.length - added}枚は変更していません。`;
+      summary = filled ? `新規${added}枚、登録済みの${filled}枚に周辺知識を追加しました。` : `追加${added}枚、同じIDの${incoming.cards.length - added}枚は変更していません。`;
       next = { ...db, decks: [...decks.values()], cards: [...cards.values()] };
     }
     // 同じ教材をもう一度選んだだけなら、直前の退避データも保つ。
-    if (mode === 'replace' || transfer || next.decks.length !== db.decks.length || next.cards.length !== db.cards.length) {
+    if (mode === 'replace' || transfer || filled || next.decks.length !== db.decks.length || next.cards.length !== db.cards.length) {
       if (inStore() || next.cards.length > 5000 || JSON.stringify(next).length + JSON.stringify(before).length > 1800000) {
         if (!await saveLarge(next, true)) return;
       } else {
-        if (before.cards.length || before.decks.length) localStorage.setItem(PREV_KEY, JSON.stringify(before));
+        if (before.cards.length || before.decks.length) localStorage.setItem(PREV_KEY, storageJSON(before));
         db = next;
         if (!save()) { db = before; return; }
       }
@@ -1109,6 +1209,7 @@ const val = (id) => document.getElementById(id).value;
 
 const actions = {
   chooseFolder: () => document.getElementById('folderFile').click(),
+  chooseKnowledge: () => document.getElementById('knowledgeFile').click(),
   chooseFiles: () => document.getElementById('batchFile').click(),
   chooseBackup: () => document.getElementById('transferFile')?.click(),
   checkUpdate: () => checkUpdate(true),
@@ -1173,7 +1274,7 @@ const actions = {
     const back = val('back').trim();
     const deckId = val('deck');
     if (!front) { document.getElementById('status').textContent = '表（問題）を入れてください。'; return; }
-    db.cards.push(makeCard(deckId, front, back));
+    db.cards.push(makeCard(deckId, front, back, val('knowledge').trim()));
     if (!(inStore() ? await saveLarge() : save())) return;
     view = { name: 'add', deckId, from: view.from, status: `追加しました（このデッキは${cardsOf(deckId).length}枚）` };
     render();
@@ -1195,6 +1296,8 @@ const actions = {
     if (!front) { alert('表（問題）を入れてください。'); return; }
     c.front = front;
     c.back = val('back').trim();
+    const knowledge = val('knowledge').trim();
+    if (knowledge) c.knowledge = knowledge; else delete c.knowledge;
     c.deckId = val('deck');
     if (!(inStore() ? await saveLarge() : save())) return;
     leaveEdit(true);
@@ -1203,7 +1306,7 @@ const actions = {
     const c = db.cards.find((x) => x.id === view.cardId);
     if (!confirm('覚えた記録を消して、新しいカードに戻します。よいですか？')) return;
     const i = db.cards.indexOf(c);
-    db.cards[i] = makeCard(c.deckId, c.front, c.back);
+    db.cards[i] = makeCard(c.deckId, c.front, c.back, c.knowledge);
     db.cards[i].id = c.id;
     if (!(inStore() ? await saveLarge() : save())) return;
     leaveEdit(true);
