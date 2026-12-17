@@ -317,3 +317,15 @@ summary { cursor: pointer; color: var(--accent); min-height: 44px; display: flex
 .track { display: flex; align-items: flex-end; width: 60%; height: 38px; background: var(--bg); margin: 4px auto; border-radius: 5px; overflow: hidden; }
 .track i { display: block; width: 100%; background: var(--new); border-radius: 4px; }
 .met .track i { background: var(--review); }
+
+.remove #search { margin: 12px 0 4px; }
+.remove input[type="checkbox"] { width: 21px; height: 21px; flex: none; margin: 0; accent-color: var(--accent); }
+.filter, .pickRow { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
+.filter { font-size: 14px; }
+.pickBar { display: flex; gap: 8px; position: sticky; top: calc(env(safe-area-inset-top) + 53px); background: var(--bg); padding: 8px 0; }
+.pickBar button { flex: 1; padding: 8px 2px; font-size: 15px; }
+.pickRow { padding: 12px 4px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.pickRow strong { display: block; margin: 3px 0; }
+.pickRow small { color: var(--sub); }
+.pickRow:has(:checked) { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+#moreMatches[hidden] { display: none; }

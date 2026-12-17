@@ -32,7 +32,7 @@ function restoreDraft() {
   if (st) st.textContent = '前の入力を戻しました。';
 }
 const BACKUP_WARN_DAYS = 7;
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const DEFAULT_RETENTION = 0.93;
 
 const $app = document.getElementById('app');
@@ -146,7 +146,7 @@ function cleanItems(d) {
   return { decks, cards, dropped: total - decks.length - cards.length };
 }
 
-function normalize(d) {
+function normalize(d, local = false) {
   const f = freshDb();
   const { decks, cards, dropped } = cleanItems(d);
   const out = {
@@ -158,6 +158,17 @@ function normalize(d) {
     decks,
     cards,
   };
+  // 削除の控えと追加の範囲は端末内だけで使う。外からのファイルには含めない。
+  if (local && Array.isArray(d.lastAdded)) out.lastAdded = d.lastAdded.filter(okId);
+  if (local && d.trashProblem) out.trashProblem = true;
+  if (local && d.trash) {
+    const removed = cleanItems(d.trash);
+    const positions = d.trash.positions;
+    if (!removed.dropped && removed.cards.length && Array.isArray(positions)
+        && positions.length === removed.cards.length && positions.every(Number.isSafeInteger)) {
+      out.trash = { decks: removed.decks, cards: removed.cards, positions };
+    } else out.trashProblem = true;
+  }
   // 旧版の標準値だけを移す。更新後に自分で90%を選び直した場合はそのまま。
   if ((d.version == null || d.version === 1) && out.settings.retention === 0.9) {
     out.settings.retention = DEFAULT_RETENTION;
@@ -173,7 +184,7 @@ function load() {
   try {
     const d = JSON.parse(raw);
     if (!d || typeof d !== 'object') throw new Error('形が違う');
-    const out = normalize(d);
+    const out = normalize(d, true);
     if (!d.noteFormat) {
       const snapshot = localStorage.getItem(NOTES_KEY);
       if (snapshot?.startsWith('[')) recoverNotes(out, snapshot);
@@ -223,7 +234,7 @@ async function restoreLibrary() {
     const data = JSON.parse(await record('readonly', store => store.get(rev.split(':')[1])));
     if (data?.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks))
       throw new Error('教材を開けませんでした');
-    const loaded = normalize(data);
+    const loaded = normalize(data, true);
     if (!data.noteFormat) {
       const key = localStorage.getItem(NOTES_KEY);
       if (key?.startsWith('notes:')) recoverNotes(loaded, await record('readonly', store => store.get(key)));
@@ -678,6 +689,7 @@ const screens = {
     return `${header('きおくカード', { back: false, right: '<button class="ghost" data-act="settings">設定</button>' })}
       <main>
         ${loadProblem ? `<div class="notice">保存データの一部が読めませんでした。元のデータは端末に別の名前で残してあります。控えのファイルがあれば設定から読み込んでください。</div>` : ''}
+        ${undoPanel()}
         ${needBackup ? `<div class="notice">控えを${db.lastBackup ? `${BACKUP_WARN_DAYS}日以上` : 'まだ'}取っていません。
           <button data-act="exportData">いま書き出す</button></div>` : ''}
         <div id="newVersion" hidden class="daily">新しい版があります。学習記録はこのまま使えます。
@@ -773,12 +785,32 @@ const screens = {
       </main>`;
   },
 
+  remove() {
+    return `${header('一括削除')}
+      <main class="remove">
+        <label>対象のデッキ<select id="scope">
+          <option value="">すべてのデッキ</option>${deckOptions(view.deckId)}
+        </select></label>
+        <input id="search" type="search" placeholder="問題・答え・周辺知識で検索" aria-label="カードを探す" value="${esc(view.q)}">
+        ${db.lastAdded?.length ? '<label class="filter"><input type="checkbox" id="latest">直近の一括登録で新しく追加した分だけ</label>' : ''}
+        <label class="filter"><input type="checkbox" id="freshOnly">未学習だけ</label>
+        <p class="hint">条件を変えると選択が外れます。デッキは残ります。</p>
+        <div class="pickBar">
+          <button data-act="pickAll" id="pickAll"></button>
+          <button class="danger" data-act="removePicked" id="removePicked" disabled></button>
+        </div>
+        <ul class="cards" id="matches"></ul>
+        <button class="wide" data-act="moreMatches" id="moreMatches">次の100枚を表示</button>
+      </main>`;
+  },
+
   list() {
     const deck = deckById(view.deckId);
     if (!deck) return screens.home();
     return `${header(deck.name, { right: `<button class="ghost" data-act="add" data-id="${esc(deck.id)}">＋</button>` })}
       <main>
         <input id="search" type="search" placeholder="カードを探す" value="${esc(view.q || '')}">
+        <button class="wide" data-act="openRemove">一括削除</button>
         <ul class="cards" id="cardList">${cardRows(deck.id, view.q || '')}</ul>
       </main>`;
   },
@@ -830,6 +862,10 @@ const screens = {
         <button class="wide" data-act="chooseFiles">一括版JSON・複数ファイルを選ぶ</button>
         <input id="batchFile" type="file" multiple accept="application/json,.json" hidden style="display:none">
         <p id="batchStatus" role="status" class="hint">フォルダを選べない場合は、一括版JSONを選んでください。</p>
+        <h2>カードの整理</h2>
+        ${undoPanel()}
+        <button class="wide" data-act="openRemove">一括削除</button>
+        <p class="hint">複数のデッキから選べます。削除したカードは控えに書き出されません。</p>
         <h2>控え</h2>
         ${db.cards.some(c => c.knowledge) ? '<p class="hint">周辺知識入りの控えは、移行先も1.6.0以降に更新してから読み込んでください。</p>' : ''}
         <p class="hint">データはこの iPhone の中だけにあります。機種変更や Safari のデータ消去に備えて、ときどき書き出して「ファイル」や iCloud Drive に置いてください。</p>
@@ -852,6 +888,104 @@ const screens = {
   },
 };
 
+// 一括削除は表示中の条件に限定する。全選択はページ外も含む。
+function resetMatches() {
+  const deck = val('scope');
+  const query = val('search').trim().toLowerCase();
+  const latest = document.getElementById('latest')?.checked && new Set(db.lastAdded);
+  const fresh = document.getElementById('freshOnly').checked;
+  view.matches = db.cards.filter(c => (!deck || c.deckId === deck)
+    && (!latest || latest.has(c.id)) && (!fresh || c.state === 'new')
+    && (!query || `${c.front}\n${c.back}\n${c.knowledge || ''}`.toLowerCase().includes(query)))
+    .sort((a, b) => b.created - a.created);
+  view.picked = new Set();
+  view.shown = 0;
+  document.getElementById('matches').innerHTML = view.matches.length ? '' : '<li class="empty">該当するカードはありません</li>';
+  moreMatches();
+  updatePicked();
+}
+
+function moreMatches() {
+  const rows = view.matches.slice(view.shown, view.shown + 100);
+  document.getElementById('matches').insertAdjacentHTML('beforeend', rows.map((c, i) =>
+    `<li><label class="pickRow">
+      <input type="checkbox" value="${view.shown + i}" ${view.picked.has(c) ? 'checked' : ''}>
+      <span><small>${esc(deckById(c.deckId)?.name)} ・ ${c.state === 'new' ? '未学習' : '学習済み'}</small>
+      <strong>${esc(c.front)}</strong>${esc(c.back)}</span>
+    </label></li>`).join(''));
+  view.shown += rows.length;
+  document.getElementById('moreMatches').hidden = view.shown >= view.matches.length;
+}
+
+function updatePicked() {
+  const all = document.getElementById('pickAll');
+  const remove = document.getElementById('removePicked');
+  const n = view.matches.length;
+  all.disabled = !n;
+  all.textContent = n && view.picked.size === n ? '全選択を解除' : `全${n}枚を選択`;
+  remove.disabled = !view.picked.size;
+  remove.textContent = `${view.picked.size}枚を削除`;
+}
+
+function undoPanel() {
+  if (db.trashProblem) return '<div class="notice">直前の一括削除の控えが読めませんでした。残ったカードは使えます。</div>';
+  return db.trash?.cards.length ? `<div class="notice">直前の一括削除 ・ ${db.trash.cards.length}枚
+    <button data-act="restoreRemoved">元に戻す</button></div>` : '';
+}
+
+async function removePicked() {
+  const { picked, matches } = view;
+  if (!picked.size || busy) return;
+  const cards = [], positions = [];
+  db.cards.forEach((c, i) => {
+    if (picked.has(c)) { cards.push(c); positions.push(i); }
+  });
+  if (cards.length !== picked.size || matches.filter(c => picked.has(c)).length !== picked.size
+      || new Set(db.cards.map(c => c.id)).size !== db.cards.length) {
+    alert('選択内容を確認できません。重複や変更がないか確認してください。');
+    return;
+  }
+  const affected = new Set(cards.map(c => c.deckId));
+  const decks = db.decks.filter(d => affected.has(d.id));
+  const scope = decks.length === 1 ? '「' + decks[0].name + '」' : decks.length + 'デッキ';
+  const studied = cards.filter(c => c.state !== 'new').length;
+  const warning = db.trash ? '前回の一括削除は元に戻せなくなります。' : '';
+  if (!confirm(`${scope}から${cards.length}枚（学習済み${studied}枚）を削除しますか？\n${cards.length === db.cards.length ? 'すべてのカードが対象です。\n' : ''}デッキは残ります。次の一括削除かデータの置き換えまで元に戻せます。\n${warning}`)) return;
+  const next = { ...db, cards: db.cards.filter(c => !picked.has(c)), trash: { decks, cards, positions } };
+  delete next.trashProblem;
+  if (await saveLarge(next, true)) go({ name: 'home' });
+}
+
+async function restoreRemoved() {
+  const trash = db.trash;
+  if (!trash || busy) return;
+  const ids = new Set(db.cards.map(c => c.id));
+  const conflicts = trash.cards.filter(c => ids.has(c.id));
+  const count = trash.cards.length - conflicts.length;
+  if (!count) {
+    alert('すべて同じIDで再登録済みです。今のカードは上書きしません。');
+    return;
+  }
+  const warning = conflicts.length ? `同じIDで再登録済みの${conflicts.length}枚は変更せず、削除の控えに残します。\n` : '';
+  if (!confirm(`${warning}一括削除した${count}枚を学習記録と一緒に戻しますか？`)) return;
+  const missing = new Set(trash.cards.filter(c => !ids.has(c.id)).map(c => c.deckId));
+  const decks = db.decks.concat(trash.decks.filter(d => missing.has(d.id) && !deckById(d.id)));
+  const cards = [];
+  let index = 0;
+  trash.cards.forEach((c, i) => {
+    if (ids.has(c.id)) return;
+    while (cards.length < trash.positions[i] && index < db.cards.length) cards.push(db.cards[index++]);
+    cards.push(c);
+  });
+  const next = { ...db, cards: cards.concat(db.cards.slice(index)), decks };
+  if (conflicts.length) {
+    const positions = trash.positions.filter((_, i) => ids.has(trash.cards[i].id));
+    next.trash = { ...trash, cards: conflicts, positions };
+  } else delete next.trash;
+  delete next.trashProblem;
+  if (await saveLarge(next, true)) go({ name: 'home' });
+}
+
 function cardRows(deckId, q) {
   const needle = q.trim().toLowerCase();
   const list = cardsOf(deckId)
@@ -867,6 +1001,17 @@ function cardRows(deckId, q) {
 }
 
 const after = {
+  remove() {
+    for (const id of ['scope', 'latest', 'freshOnly']) document.getElementById(id)?.addEventListener('change', resetMatches);
+    document.getElementById('search').addEventListener('input', resetMatches);
+    document.getElementById('matches').addEventListener('change', e => {
+      const c = view.matches[Number(e.target.value)];
+      if (e.target.checked) view.picked.add(c);
+      else view.picked.delete(c);
+      updatePicked();
+    });
+    resetMatches();
+  },
   home() {
     document.getElementById('transferFile')?.addEventListener('change', importData);
     if (updateReady) document.getElementById('newVersion').hidden = false;
@@ -1057,7 +1202,8 @@ function exportData() {
   // 旧版が補足だけ捨てて引き継ぎ完了と表示するのを防ぐ。通常の控えは従来形式。
   const withNotes = db.cards.some(c => c.knowledge);
   const name = `kioku-card-${stamp}${withNotes ? '-v1.6以降' : ''}.json`;
-  const json = JSON.stringify({ ...db, app: withNotes ? 'kioku-card-notes' : 'kioku-card', exportedAt: now });
+  const { trash, trashProblem, lastAdded, ...active } = db;
+  const json = JSON.stringify({ ...active, app: withNotes ? 'kioku-card-notes' : 'kioku-card', exportedAt: now });
   const file = new File([json], name, { type: 'application/json' });
   const exported = db;
   const done = async () => {
@@ -1146,12 +1292,12 @@ async function importData(ev) {
     const before = db;
     let next, summary = '', filled = 0;
     if (mode === 'replace' || transfer) {
-      if (transfer && (db.cards.length || db.decks.length || loadProblem || db.dropped)) {
+      if (transfer && (db.trash || db.cards.length || db.decks.length || loadProblem || db.dropped)) {
         throw new Error('引き継ぎはデータが空のときだけ使えます。');
       }
       if (transfer && (!incoming.cards.length || incoming.dropped || new Set(incoming.cards.map(c => c.id)).size !== incoming.cards.length)) throw new Error('カードが空か、読めない項目があります。元の控えを確認してください。');
       const ask = transfer ? `控えの${incoming.decks.length}科目・${incoming.cards.length}枚と学習記録を、この画面に引き継ぎますか？`
-        : `今のデータ（${db.cards.length}枚）を、控えのデータ（${incoming.cards.length}枚）に置き換えます。よいですか？`;
+        : `${db.trash ? '直前の一括削除も元に戻せなくなります。' : ''}今のデータ（${db.cards.length}枚）を、控えのデータ（${incoming.cards.length}枚）に置き換えます。よいですか？`;
       if (!confirm(ask)) return;
       next = incoming;
     } else {
@@ -1184,6 +1330,7 @@ async function importData(ev) {
       }
       summary = filled ? `新規${added}枚、登録済みの${filled}枚に周辺知識を追加しました。` : `追加${added}枚、同じIDの${incoming.cards.length - added}枚は変更していません。`;
       next = { ...db, decks: [...decks.values()], cards: [...cards.values()] };
+      if (added > 0) next.lastAdded = next.cards.slice(-added).map(c => c.id);
     }
     // 同じ教材をもう一度選んだだけなら、直前の退避データも保つ。
     if (mode === 'replace' || transfer || filled || next.decks.length !== db.decks.length || next.cards.length !== db.cards.length) {
@@ -1208,6 +1355,18 @@ async function importData(ev) {
 const val = (id) => document.getElementById(id).value;
 
 const actions = {
+  openRemove() {
+    go({ name: 'remove', from: view, deckId: view.deckId || '', q: view.q || '' });
+  },
+  moreMatches,
+  pickAll() {
+    const all = view.picked.size !== view.matches.length;
+    view.picked = new Set(all ? view.matches : []);
+    for (const box of document.querySelectorAll('#matches input')) box.checked = all;
+    updatePicked();
+  },
+  removePicked,
+  restoreRemoved,
   chooseFolder: () => document.getElementById('folderFile').click(),
   chooseKnowledge: () => document.getElementById('knowledgeFile').click(),
   chooseFiles: () => document.getElementById('batchFile').click(),
@@ -1286,6 +1445,7 @@ const actions = {
     if (!cards.length) { alert('追加できる行がありませんでした。区切り文字を確かめてください。'); return; }
     const base = Date.now();
     cards.forEach(([f, b], i) => { const c = makeCard(deckId, f, b); c.created = base + i; db.cards.push(c); });
+    db.lastAdded = db.cards.slice(-cards.length).map(c => c.id);
     if (!(inStore() ? await saveLarge() : save())) return;
     view = { name: 'add', deckId, from: view.from, status: `${cards.length}枚追加しました${skipped ? `（読めなかった行${skipped}行）` : ''}` };
     render();
