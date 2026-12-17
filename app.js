@@ -219,7 +219,8 @@ async function record(mode, operation) {
   } finally { conn.close(); }
 }
 
-// 1.6のタブが設定を保存しても維持される退避先に、取り消し用の記録を分けて置く。
+// 旧版の取り込みは直前の版を入れ替える。取り消し用の記録は独立したキーで保持する。
+const REMOVED_KEY = KEY + '.removed';
 function readRemoved(raw, decks) {
   const source = JSON.parse(raw);
   const removed = cleanItems(source);
@@ -241,7 +242,7 @@ async function restoreLibrary() {
     if (data?.app !== 'kioku-card' || !Array.isArray(data.cards) || !Array.isArray(data.decks))
       throw new Error('教材を開けませんでした');
     const loaded = normalize(data, true);
-    const backup = rev.split(':')[2];
+    const backup = localStorage.getItem(REMOVED_KEY);
     if (backup?.startsWith('removed-')) {
       try {
         loaded.trash = readRemoved(await record('readonly', store => store.get(backup)), loaded.decks);
@@ -271,9 +272,9 @@ async function saveLarge(next = db, importing = false) {
   const initial = loadedRev;
   const [, old, previous] = initial.split(':');
   const id = uid();
-  const reuse = previous?.startsWith('removed-') && next.trash === db.trash && !importing;
-  const backup = next.trash ? (reuse ? previous : 'removed-' + id)
-    : importing && old ? old : previous?.startsWith('removed-') ? '' : previous || '';
+  const backup = importing && old ? old : previous || '';
+  const priorRemoved = localStorage.getItem(REMOVED_KEY);
+  const removed = next.trash ? (priorRemoved && next.trash === db.trash ? priorRemoved : 'removed-' + id) : null;
   busy = true;
   try {
     const { trash, trashProblem, ...active } = next;
@@ -281,7 +282,7 @@ async function saveLarge(next = db, importing = false) {
     const snapshot = noteSnapshot(next);
     const noteKey = snapshot ? 'notes:' + id : '';
     await record('readwrite', store => {
-      if (trash && !reuse) store.add(JSON.stringify(trash), backup);
+      if (trash && removed !== priorRemoved) store.add(JSON.stringify(trash), removed);
       if (snapshot) store.add(snapshot, noteKey);
       return store.add(raw, id);
     });
@@ -295,13 +296,20 @@ async function saveLarge(next = db, importing = false) {
       loadedRev = nextRev;
     }
     const priorNotes = localStorage.getItem(NOTES_KEY);
-    writeSnapshot(noteKey);
-    try { localStorage.setItem(LIBRARY_KEY, rev); }
-    catch (e) { writeSnapshot(priorNotes); throw e; }
+    const pointToRemoved = key => key ? localStorage.setItem(REMOVED_KEY, key) : localStorage.removeItem(REMOVED_KEY);
+    try {
+      writeSnapshot(noteKey);
+      if (removed !== priorRemoved) pointToRemoved(removed);
+      localStorage.setItem(LIBRARY_KEY, rev);
+    } catch (e) {
+      if (removed !== priorRemoved) pointToRemoved(priorRemoved);
+      writeSnapshot(priorNotes);
+      throw e;
+    }
     loadedRev = rev;
     db = next;
     try { localStorage.removeItem(DRAFT_KEY); } catch {}
-    for (const key of [old, previous, priorNotes?.startsWith('notes:') && priorNotes]) {
+    for (const key of [old, previous, removed !== priorRemoved && priorRemoved, priorNotes?.startsWith('notes:') && priorNotes]) {
       if (key && key !== backup) record('readwrite', store => store.delete(key)).catch(console.warn);
     }
     return true;
